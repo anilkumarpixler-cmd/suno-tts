@@ -20,5 +20,60 @@
     "is_default": true,
     "avatar": "\ud83d\udc64",
     "file_path": "C:\\Suno_Project\\suno-tts\\data\\recordings\\v_9710ab13b2.m4a"
+  },
+  {
+    "id": "v_d220304007",
+    "name": "Hello",
+    "languages": [
+      "Hindi"
+    ],
+    "status": "Ready",
+    "is_default": false,
+    "avatar": "\ud83d\udc64",
+    "file_path": "D:\\Suno\\suno-tts\\data\\recordings\\v_d220304007.m4a"
+  },
+  {
+    "id": "v_37da2e3e69",
+    "name": "Mangu",
+    "languages": [
+      "Hindi"
+    ],
+    "status": "Ready",
+    "is_default": false,
+    "avatar": "\ud83d\udc64",
+    "file_path": "D:\\Suno\\suno-tts\\data\\recordings\\v_37da2e3e69.m4a"
+  },
+  {
+    "id": "v_8c64fe677f",
+    "name": "Punjabi",
+    "languages": [
+      "Punjabi"
+    ],
+    "status": "Ready",
+    "is_default": false,
+    "avatar": "\ud83d\udc64",
+    "file_path": "D:\\Suno\\suno-tts\\data\\recordings\\v_8c64fe677f.m4a"
+  },
+  {
+    "id": "v_ff5da37c9e",
+    "name": "Hy",
+    "languages": [
+      "English"
+    ],
+    "status": "Ready",
+    "is_default": false,
+    "avatar": "\ud83d\udc64",
+    "file_path": "D:\\Suno\\suno-tts\\data\\recordings\\v_ff5da37c9e.m4a"
+  },
+  {
+    "id": "v_8aa05bc828",
+    "name": "Dhb",
+    "languages": [
+      "Hindi"
+    ],
+    "status": "Ready",
+    "is_default": false,
+    "avatar": "\ud83d\udc64",
+    "file_path": "D:\\Suno\\suno-tts\\data\\recordings\\v_8aa05bc828.m4a"
   }
 ]
