@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 from app.api.convert import router as convert_router
 from app.api.tts import router as tts_router
 from app.api.voices import router as voices_router
+from app.services.chatterbox_client import colab_configured, ping_colab
 from app.store import ensure_dirs
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
@@ -55,6 +56,21 @@ async def request_validation_exception_handler(request: Request, exc: RequestVal
 
 
 @app.get("/health")
-def health():
-    gpu = os.getenv("GPU_URL", "").strip() or None
-    return {"ok": True, "role": "proxy", "gpu_url": gpu}
+async def health():
+    configured = colab_configured()
+    if configured:
+        ping = await ping_colab()
+    else:
+        ping = {"reachable": False, "cuda": False, "loaded": False}
+
+    gpu = os.getenv("GPU_URL", "").strip() or os.getenv("COLAB_TTS_URL", "").strip() or None
+    return {
+        "ok": True,
+        "role": "proxy",
+        "gpu_url": gpu,
+        "colab": configured,
+        "colabConfigured": configured,
+        "colabReachable": bool(ping.get("reachable")),
+        "colabCuda": bool(ping.get("cuda")),
+        "colabLoaded": bool(ping.get("loaded")),
+    }
