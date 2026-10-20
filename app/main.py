@@ -1,7 +1,7 @@
 import asyncio
-import os
-from contextlib import asynccontextmanager
-from pathlib import Path
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
@@ -12,9 +12,9 @@ from fastapi.responses import JSONResponse
 from app.api.story import router as story_router
 from app.api.tts import router as tts_router
 from app.api.voices import router as voices_router
-from app.services.chatterbox_client import colab_configured, ping_colab
-from app.services.profiles import gpu_monitor
-from app.services.story_cache import purge_mp3_stories
+from app.services.chatterbox_client import colab_configured
+from app.services.gpu_status import gpu_status, watch_gpu
+from app.services.voice_prep import resume_pending
 from app.store import ensure_dirs
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
@@ -43,38 +43,36 @@ app.include_router(story_router, prefix="/v1")
 app.include_router(tts_router, prefix="/v1")
 
 
-@app.exception_handler(RequestValidationError)
-async def request_validation_exception_handler(request: Request, exc: RequestValidationError):
-    errors = []
-    for item in exc.errors():
-        entry = {key: value for key, value in item.items() if key != "input"}
-        raw = item.get("input")
-        if isinstance(raw, (bytes, bytearray)):
-            entry["input"] = f"<{len(raw)} bytes>"
-        elif isinstance(raw, str) and len(raw) > 240:
-            entry["input"] = raw[:240] + "..."
-        else:
-            entry["input"] = raw
-        errors.append(entry)
-    return JSONResponse(status_code=422, content={"detail": errors})
+@app.on_event("startup")
+async def resume_voice_prep():
+    # Voices still "Preparing" were interrupted by a restart; finish them in the background.
+    asyncio.create_task(resume_pending())
+    # Keeps the GPU state fresh in the background, so /health never waits for Kaggle.
+    if colab_configured():
+        _background_tasks.append(asyncio.create_task(watch_gpu()))
+
+
+# Strong references, so background loops are not garbage-collected.
+_background_tasks: list[asyncio.Task[None]] = []
+
+
+@app.get("/ping")
+def ping():
+    # Backend check only: answers at once and never touches Kaggle.
+    return {"ok": True}
 
 
 @app.get("/health")
-async def health():
+def health():
     configured = colab_configured()
-    if configured:
-        ping = await ping_colab()
-    else:
-        ping = {"reachable": False, "cuda": False, "loaded": False}
-
-    gpu = os.getenv("GPU_URL", "").strip() or os.getenv("COLAB_TTS_URL", "").strip() or None
+    gpu = gpu_status() if configured else {"reachable": False, "cuda": False, "loaded": False}
     return {
         "ok": True,
         "role": "proxy",
         "gpu_url": gpu,
         "colab": configured,
         "colabConfigured": configured,
-        "colabReachable": bool(ping.get("reachable")),
-        "colabCuda": bool(ping.get("cuda")),
-        "colabLoaded": bool(ping.get("loaded")),
+        "colabReachable": bool(gpu.get("reachable")),
+        "colabCuda": bool(gpu.get("cuda")),
+        "colabLoaded": bool(gpu.get("loaded")),
     }

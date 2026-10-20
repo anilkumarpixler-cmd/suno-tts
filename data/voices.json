@@ -1,32 +1,27 @@
 [
   {
-    "id": "v_d2e95f7e14",
-    "name": "Mangal",
-    "languages": [
-      "Hindi"
-    ],
-    "is_default": false,
-    "avatar": "\ud83d\udc64",
-    "file_path": "D:\\Suno\\suno-tts\\data\\recordings\\v_d2e95f7e14.wav"
-  },
-  {
-    "id": "v_fd380cfd7b",
-    "name": "Mangal",
-    "languages": [
-      "Hindi"
-    ],
-    "is_default": true,
-    "avatar": "\ud83d\udc64",
-    "file_path": "D:\\Suno\\suno-tts\\data\\recordings\\v_fd380cfd7b.wav"
-  },
-  {
-    "id": "v_fe1c38f903",
+    "id": "v_142acedbcb",
     "name": "Papa",
     "languages": [
+      "English"
+    ],
+    "status": "Ready",
+    "is_default": true,
+    "avatar": "\ud83d\udc64",
+    "file_path": "C:\\Suno_Project\\suno-tts\\data\\recordings\\v_142acedbcb.wav",
+    "prompt_path": "C:\\Suno_Project\\suno-tts\\data\\recordings\\v_142acedbcb.prompt.wav",
+    "gpu_prepared": false
+  },
+  {
+    "id": "v_bb7a61f9cb",
+    "name": "Brother",
+    "languages": [
       "Hindi"
     ],
     "is_default": false,
     "avatar": "\ud83d\udc64",
-    "file_path": "D:\\Suno\\suno-tts\\data\\recordings\\v_fe1c38f903.wav"
+    "file_path": "C:\\Suno_Project\\suno-tts\\data\\recordings\\v_bb7a61f9cb.wav",
+    "prompt_path": "C:\\Suno_Project\\suno-tts\\data\\recordings\\v_bb7a61f9cb.prompt.wav",
+    "gpu_prepared": false
   }
 ]
