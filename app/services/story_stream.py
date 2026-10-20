@@ -430,6 +430,9 @@ async def start_story_stream(
             async with asyncio.TaskGroup() as group:
                 for index in range(1, len(chunks)):
                     group.create_task(_generate_chunk(index))
+            # Chunk 0 is made for the play request, not here: the final file must wait for it too,
+            # or a one-chunk story fails ("No valid chunk audio") and a longer one loses its start.
+            await asyncio.shield(_submit_chunk(story_key, 0, chunks, language, prompt_wav_path, PRIO_FIRST))
             await asyncio.to_thread(_merge_chunk_wavs, story_stream_chunk_paths(story_key, len(chunks)), final_path)
             _notify_files_changed()
         except Exception as error:
