@@ -135,7 +135,8 @@ async def ping_colab() -> dict:
     return {
         "reachable": True,
         "cuda": bool(data.get("cuda")),
-        "loaded": bool(data.get("loaded")),
+        # The old Kaggle gpu_app has no "loaded": it only answers /health once its model is ready.
+        "loaded": bool(data.get("loaded") or data.get("role") == "gpu_app"),
         "error": None,
     }
 
@@ -168,6 +169,86 @@ def _raise_for_colab(response: httpx.Response, action: str) -> None:
 
 def _is_unknown_voice(response: httpx.Response) -> bool:
     return response.status_code == 404 and "voice not found" in (response.text or "").lower()
+
+
+def _is_missing_route(response: httpx.Response) -> bool:
+    # FastAPI's own 404 for a route the GPU server doesn't have (not a "voice not found").
+    if response.status_code != 404:
+        return False
+    try:
+        return response.json().get("detail") == "Not Found"
+    except Exception:
+        return False
+
+
+# The old Kaggle gpu_app (/v1/voices/enroll, /v1/story/read) has no /generate or /voice. Set on
+# the first missing route, so later chunks go straight to the old routes.
+_legacy_gpu = False
+_legacy_locks: dict[str, asyncio.Lock] = {}
+
+
+def _use_legacy_gpu() -> None:
+    global _legacy_gpu
+    if not _legacy_gpu:
+        _legacy_gpu = True
+        print("[colab] GPU is the old gpu_app: using /v1/voices/enroll and /v1/story/read", flush=True)
+
+
+def _legacy_voice_id(prompt_path: str) -> str:
+    return "k_" + _voice_key(prompt_path)[:16]
+
+
+def _legacy_profile_path(prompt_path: str) -> Path:
+    # The gpu_app's cloned voice (.pt) next to the prompt: a Kaggle restart loads it back
+    # instead of cloning the voice again.
+    prompt = Path(prompt_path)
+    return prompt.with_name(f"{prompt.name}.{_voice_key(prompt_path)[:16]}.gpuapp.pt")
+
+
+async def _legacy_ensure_voice(client: httpx.AsyncClient, prompt_path: str) -> str:
+    voice_id = _legacy_voice_id(prompt_path)
+    lock = _legacy_locks.setdefault(voice_id, asyncio.Lock())
+    async with lock:
+        profile = _legacy_profile_path(prompt_path)
+        if profile.exists():
+            with open(profile, "rb") as handle:
+                files = {"profile": (profile.name, handle, "application/octet-stream")}
+                response = await client.post(
+                    f"{COLAB_TTS_URL}/v1/voices/load",
+                    data={"voice_id": voice_id},
+                    files=files,
+                    headers=_colab_headers(),
+                )
+            if response.status_code == 200:
+                print(f"[colab] loaded voice {voice_id} from saved profile", flush=True)
+                return voice_id
+            print(f"[colab] saved profile load failed {voice_id} ({response.status_code}), cloning again", flush=True)
+        with open(prompt_path, "rb") as handle:
+            files = {"audio": (Path(prompt_path).name, handle, "application/octet-stream")}
+            response = await client.post(
+                f"{COLAB_TTS_URL}/v1/voices/enroll",
+                data={"voice_id": voice_id},
+                files=files,
+                headers=_colab_headers(),
+            )
+        _raise_for_colab(response, "voice enroll")
+        if response.content:
+            profile.write_bytes(response.content)
+        print(f"[colab] enrolled voice {voice_id}", flush=True)
+        return voice_id
+
+
+async def _legacy_generate(
+    client: httpx.AsyncClient, text: str, language_id: str, prompt_path: str
+) -> httpx.Response:
+    voice_id = _legacy_voice_id(prompt_path)
+    data = {"voice_id": voice_id, "text": text, "language": language_id}
+    response = await client.post(f"{COLAB_TTS_URL}/v1/story/read", data=data, headers=_colab_headers())
+    if response.status_code == 409:
+        # voice_not_loaded: first use of this voice, or Kaggle restarted.
+        await _legacy_ensure_voice(client, prompt_path)
+        response = await client.post(f"{COLAB_TTS_URL}/v1/story/read", data=data, headers=_colab_headers())
+    return response
 
 
 async def _post_generate(
@@ -237,6 +318,10 @@ async def _upload_voice(client: httpx.AsyncClient, prompt_path: str) -> str:
     with open(prompt_path, "rb") as handle:
         files = {"audio": (Path(prompt_path).name, handle, "application/octet-stream")}
         response = await client.post(f"{COLAB_TTS_URL}/voice", files=files, headers=_colab_headers())
+    if _is_missing_route(response):
+        _use_legacy_gpu()
+        await _legacy_ensure_voice(client, prompt_path)
+        return _voice_key(prompt_path)
     _raise_for_colab(response, "voice upload")
     try:
         voice_key = str(response.json()["voice_key"])
@@ -253,15 +338,23 @@ async def upload_voice_to_gpu(prompt_path: str) -> str:
         raise RuntimeError("COLAB_TTS_URL is not set")
     client = _shared_client()
     voice_key = _voice_key(prompt_path)
+    if _legacy_gpu:
+        await _legacy_ensure_voice(client, prompt_path)
+        return voice_key
     if await _restore_conds(client, prompt_path, voice_key):
         return voice_key
     return await _upload_voice(client, prompt_path)
 
 
 async def _generate(client: httpx.AsyncClient, text: str, language_id: str, prompt_path: str) -> httpx.Response:
+    if _legacy_gpu:
+        return await _legacy_generate(client, text, language_id, prompt_path)
     # Send only the voice key; the server keeps the prompt from the first upload.
     voice_key = _voice_key(prompt_path)
     response = await _post_generate(client, text, language_id, voice_key=voice_key)
+    if _is_missing_route(response):
+        _use_legacy_gpu()
+        return await _legacy_generate(client, text, language_id, prompt_path)
     if _is_unknown_voice(response):
         # Kaggle session restarted: send the saved prepared voice so it is not prepared again.
         # First use of this voice (no saved conds): upload the prompt once.
