@@ -1,6 +1,7 @@
 import asyncio
 from pathlib import Path
 
+import httpx
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
@@ -66,14 +67,19 @@ async def create_story_stream(body: StoryStreamRequest, request: Request):
     if prompt is None:
         raise HTTPException(503, "No prompt/voice recording available for streaming TTS")
 
-    output = await start_story_stream(
-        story_text=text,
-        language=body.language,
-        voice_id=body.voice_id,
-        voice_version=body.voice_version,
-        prompt_wav_path=prompt[1],
-        play_id=body.play_id,
-    )
+    try:
+        output = await start_story_stream(
+            story_text=text,
+            language=body.language,
+            voice_id=body.voice_id,
+            voice_version=body.voice_version,
+            prompt_wav_path=prompt[1],
+            play_id=body.play_id,
+        )
+    except (RuntimeError, httpx.HTTPError) as error:
+        # GPU unreachable (tunnel down, Kaggle stopped) or it refused the chunk: a clear 503 the
+        # app shows as "GPU not connected", not an unhandled 500.
+        raise HTTPException(503, f"GPU not connected: {error}") from error
 
     base = str(request.base_url).rstrip("/")
     story_key = output.get("key")
