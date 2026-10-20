@@ -10,7 +10,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from app.services.audio import delete_file, media_type_for, save_bytes, save_recording
-from app.services.profiles import ERROR, READY, voice_state
+from app.services.profiles import CLONING, READY
 from app.services.voice_prep import prepare_voice
 from app.store import load_voices, save_voices
 
@@ -49,10 +49,11 @@ def _parse_languages(raw: str | list[str]) -> list[str]:
 
 def _with_urls(request: Request, voice: dict[str, Any]) -> dict[str, Any]:
     base = str(request.base_url).rstrip("/")
-    # Ready only once the profile is cloned, saved and loaded on the GPU, not when the
-    # recording is saved. `status` stays for older app builds.
-    state, error = voice_state(voice["id"])
-    status = "Ready" if state == READY else "Incomplete" if state == ERROR else "Processing"
+    # Ready once voice_prep has finished with the recording (status "Ready"); a story uploads the
+    # voice to the GPU on demand if that step failed. `status` stays for older app builds.
+    state = READY if voice.get("status", "Ready") == "Ready" else CLONING
+    status = "Ready" if state == READY else "Processing"
+    error = ""
     return {
         **voice,
         "audio_url": f"{base}/v1/voices/{voice['id']}/audio",
