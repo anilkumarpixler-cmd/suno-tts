@@ -18,14 +18,6 @@ from app.store import RECORDINGS_DIR, ROOT, TTS_DIR, ensure_dirs
 
 logger = logging.getLogger("uvicorn.error")
 
-WAV_EXTENSIONS = {".wav"}
-# Seconds of a narrator recording sent for cloning (Chatterbox conditions on the first 10 s).
-REFERENCE_SECONDS = 15
-# RNNoise model (ffmpeg arnndn) that cleans a narrator recording as it arrives: Chatterbox copies
-# room noise (fan, traffic) from the recording into every story. "conjoined-burgers" from
-# GregorR/rnnoise-models: recorded speech, general noise (breaths are kept). RNNOISE_MODEL overrides.
-DEFAULT_RNNOISE_MODEL = ROOT / "models" / "rnnoise" / "cb.rnnn"
-
 # Bump when prompt/chunk processing changes so cached story audio is regenerated.
 AUDIO_PIPELINE_VERSION = "4"
 
@@ -41,14 +33,19 @@ PROMPT_FILTER = (
 )
 
 # Silence appended to every chunk except the last, so a chunk change sounds like a full stop.
-CHUNK_PAUSE_MS = 150
-_FRAME_MS = 20
-_SPEECH_DROP = 10 ** (22 / 20)  # cut level = 90th-percentile frame RMS - 17 dB (tuned on real chunks)
-_ONSET_FRAMES = 6  # speech must hold for most of 60 ms, so a single noise blip is skipped
-_PRE_ROLL_MS = 2
-_POST_ROLL_MS = 150
-_FADE_IN_MS = 20  # spans the pre-roll, so what is left of the lead-in ramps up from silence
-_FADE_OUT_MS =20
+CHUNK_PAUSE_MS = 10
+_FRAME_MS = 10
+_SPEECH_DROP = 10 ** (17 / 20)  # start cut level = 90th-percentile frame RMS - 17 dB (tuned on real chunks)
+_ONSET_FRAMES = 6  # speech must hold for most of 120 ms, so a single noise blip is skipped
+# The end is looser: last consonants (s, t, th, f) are quiet and short and were being cut.
+# End cut level = 90th-percentile frame RMS - 22 dB. Not lower: Chatterbox's tail noise sits about
+# 24 dB under speech, and a lower cut keeps the whole noisy tail.
+_END_DROP = 10 ** (22 / 20)
+_END_FRAMES = 3  # 2 of 3 frames (40 of 60 ms) above the end cut still count as speech
+_PRE_ROLL_MS = 40
+_POST_ROLL_MS = 100
+_FADE_IN_MS = 40  # spans the pre-roll, so what is left of the lead-in ramps up from silence
+_FADE_OUT_MS = 40
 _MIN_CLEAN_S = 0.3
 
 
@@ -59,21 +56,11 @@ def _extension(filename: str | None) -> str:
 
 
 def save_bytes(voice_id: str, data: bytes, filename: str | None) -> Path:
+    # Kept as the phone sent it: the original. prepare_prompt_wav makes the WAV the GPU needs.
     ensure_dirs()
     dest = RECORDINGS_DIR / f"{voice_id}.{_extension(filename)}"
     dest.write_bytes(data)
-    if dest.suffix.lower() in WAV_EXTENSIONS:
-        clean = dest.with_suffix(".clean.wav")
-        if denoise_to_wav(dest, clean):
-            clean.replace(dest)
-        return dest
-    # The wav is the narrator's recording from now on (cloning, preview); the original stays as is.
-    wav = dest.with_suffix(".wav")
-    wav.unlink(missing_ok=True)
-    if denoise_to_wav(dest, wav):
-        return wav
-    wav = ensure_wav(dest)
-    return wav if wav.suffix.lower() == ".wav" else dest
+    return dest
 
 
 async def save_recording(voice_id: str, upload: UploadFile) -> Path:
@@ -135,17 +122,18 @@ def find_cloned_tts_path(tts_id: str) -> Path | None:
     return None
 
 
-def _speech_bounds(levels: list[int], cut: float) -> tuple[int, int] | None:
-    """First and last frame where speech holds above `cut` for most of _ONSET_FRAMES."""
-    need = _ONSET_FRAMES - 1
+def _speech_bounds(levels: list[int], start_cut: float, end_cut: float) -> tuple[int, int] | None:
+    """First frame where speech holds above `start_cut` for most of _ONSET_FRAMES, and last frame
+    where it holds above the lower `end_cut` for most of _END_FRAMES."""
     count = len(levels)
     start = next(
-        (i for i in range(count - _ONSET_FRAMES + 1) if sum(v > cut for v in levels[i:i + _ONSET_FRAMES]) >= need),
+        (i for i in range(count - _ONSET_FRAMES + 1)
+         if sum(v > start_cut for v in levels[i:i + _ONSET_FRAMES]) >= _ONSET_FRAMES - 1),
         None,
     )
     end = next(
-        (i for i in range(count - 1, _ONSET_FRAMES - 2, -1)
-         if sum(v > cut for v in levels[i - _ONSET_FRAMES + 1:i + 1]) >= need),
+        (i for i in range(count - 1, _END_FRAMES - 2, -1)
+         if sum(v > end_cut for v in levels[i - _END_FRAMES + 1:i + 1]) >= _END_FRAMES - 1),
         None,
     )
     if start is None or end is None or end < start:
@@ -170,7 +158,7 @@ def clean_chunk_wav(data: bytes, pad_end_ms: int = 0) -> bytes:
     frame = rate * _FRAME_MS // 1000
     levels = [audioop.rms(raw[offset:offset + frame * 2], 2) for offset in range(0, len(raw), frame * 2)]
     speech_level = sorted(levels)[int(len(levels) * 0.9)]
-    bounds = _speech_bounds(levels, speech_level / _SPEECH_DROP)
+    bounds = _speech_bounds(levels, speech_level / _SPEECH_DROP, speech_level / _END_DROP)
     if bounds is None:
         return data
 
@@ -235,6 +223,8 @@ def media_type_for(path: Path) -> str:
         return "audio/wav"
     if suffix in {".m4a", ".mp4"}:
         return "audio/mp4"
+    if suffix == ".flac":
+        return "audio/flac"
     return "audio/mpeg"
 
 
@@ -255,83 +245,48 @@ def _ffmpeg_bin() -> str | None:
     return None
 
 
-def denoise_to_wav(src: Path, dest: Path) -> bool:
-    """`src` with background noise removed (RNNoise) as 24 kHz mono wav at `dest`. False, with
-    one log line, when the model or ffmpeg is missing or ffmpeg fails (the caller converts plainly)."""
-    model = Path(os.getenv("RNNOISE_MODEL") or DEFAULT_RNNOISE_MODEL).resolve()
-    ffmpeg = _ffmpeg_bin()
-    if not ffmpeg or not model.is_file():
-        logger.warning("[denoise] skipped for %s: %s missing", src.name, "ffmpeg" if not ffmpeg else model)
-        return False
-    # Run from the model's folder with its bare name: a Windows path ("D:\...") would break
-    # ffmpeg's filter options at the ":". arnndn resamples to its 48 kHz internally.
-    result = subprocess.run(
-        [ffmpeg, "-y", "-i", str(src.resolve()), "-af", f"arnndn=m={model.name}", "-ac", "1", "-ar", "24000", str(dest.resolve())],
-        cwd=model.parent,
-        capture_output=True,
-        check=False,
-    )
-    if result.returncode == 0 and dest.exists() and dest.stat().st_size > 0:
-        logger.info("[denoise] %s cleaned with RNNoise (%s)", src.name, model.name)
-        return True
-    dest.unlink(missing_ok=True)
-    error = result.stderr.decode(errors="replace").strip().splitlines()
-    logger.warning("[denoise] failed for %s: %s", src.name, error[-1] if error else f"exit {result.returncode}")
-    return False
+# Finished stories are stored as AAC: speech at 24 kHz mono sounds the same at 64 kbps and the
+# file is ~6x smaller than the WAV. Encoded once, from the merged WAV, so quality never drops.
+STORY_AAC_ARGS = ["-c:a", "aac", "-b:a", "64k", "-ac", "1", "-movflags", "+faststart"]
+# Lossless fallback when AAC encoding fails: about half the WAV size.
+STORY_FLAC_ARGS = ["-c:a", "flac", "-compression_level", "8"]
 
 
-def reference_clip(path: Path) -> tuple[str, bytes]:
-    """The part of a recording Chatterbox uses for cloning: leading silence cut, first
-    REFERENCE_SECONDS kept (it reads only the first 10 s). Smaller upload, faster enroll.
-    Falls back to the whole file when ffmpeg is missing or fails."""
-    ffmpeg = _ffmpeg_bin()
-    if ffmpeg:
-        with tempfile.TemporaryDirectory() as tmp:
-            clip = Path(tmp) / f"{path.stem}.wav"
-            result = subprocess.run(
-                [
-                    ffmpeg, "-y", "-i", str(path),
-                    "-af", "silenceremove=start_periods=1:start_threshold=-45dB:start_silence=0.1",
-                    "-t", str(REFERENCE_SECONDS), "-ac", "1", "-ar", "24000", str(clip),
-                ],
-                capture_output=True,
-                check=False,
-            )
-            if result.returncode == 0 and clip.exists() and clip.stat().st_size > 0:
-                return clip.name, clip.read_bytes()
-    return path.name, path.read_bytes()
-
-
-def ensure_wav(path: Path) -> Path:
-    if not path.exists():
-        return path
-    if path.suffix.lower() in WAV_EXTENSIONS:
-        return path
-
-    wav = path.with_suffix(".wav")
-    if wav.exists() and wav.stat().st_size > 0:
-        return wav
-
+def _ffmpeg_encode(source: Path, dest: Path, codec_args: list[str]) -> Path | None:
     ffmpeg = _ffmpeg_bin()
     if not ffmpeg:
-        return path
-
+        return None
+    # Same extension as dest, so ffmpeg picks the right container.
+    tmp = dest.with_name(f"{dest.stem}.tmp{dest.suffix}")
     try:
         subprocess.run(
-            [ffmpeg, "-y", "-i", str(path), "-ac", "1", "-ar", "24000", str(wav)],
+            [ffmpeg, "-y", "-loglevel", "error", "-i", str(source), *codec_args, str(tmp)],
             check=True,
             capture_output=True,
         )
-        if wav.exists() and wav.stat().st_size > 0:
-            return wav
-    except Exception:
-        wav.unlink(missing_ok=True)
-    return path
+        if tmp.exists() and tmp.stat().st_size > 0:
+            tmp.replace(dest)
+            return dest
+    except Exception as error:
+        print(f"[audio] {dest.suffix} encode failed: {error}", flush=True)
+    tmp.unlink(missing_ok=True)
+    return None
+
+
+def compress_story_wav(wav: Path) -> Path:
+    """The file to store for a finished story: final.m4a, else final.flac, else the WAV itself
+    (ffmpeg missing or both encodes failed)."""
+    return (
+        _ffmpeg_encode(wav, wav.with_suffix(".m4a"), STORY_AAC_ARGS)
+        or _ffmpeg_encode(wav, wav.with_suffix(".flac"), STORY_FLAC_ARGS)
+        or wav
+    )
 
 
 def prepare_prompt_wav(source: Path) -> Path:
-    """Cleaned copy of a voice recording for cloning (`<name>.prompt.wav`), rebuilt when the
-    recording changes. Falls back to the original file if ffmpeg is missing or fails."""
+    """Cleaned 24 kHz mono WAV of a voice recording (any format ffmpeg reads) for cloning
+    (`<name>.prompt.wav`), rebuilt when the recording changes. Falls back to the original file if
+    ffmpeg is missing or fails."""
     dest = source.with_name(f"{source.stem}.prompt.wav")
     if dest.exists() and dest.stat().st_size > 0 and dest.stat().st_mtime >= source.stat().st_mtime:
         return dest
