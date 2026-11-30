@@ -88,11 +88,7 @@ async def set_default(db: AsyncSession, user_id: int, voice_id: str) -> None:
 
 
 async def delete_voice(db: AsyncSession, voice: Voice) -> None:
-    user_id, was_default = voice.user_id, voice.is_default
+    # No new default is picked: the app then narrates in System Voice, and the server agrees.
+    # TTS fallback still tries the oldest voice first (ordered by created_at).
     await db.delete(voice)
     await db.flush()
-    if was_default:
-        # The oldest remaining voice becomes the default.
-        remaining = await list_voices(db, user_id)
-        if remaining:
-            remaining[0].is_default = True

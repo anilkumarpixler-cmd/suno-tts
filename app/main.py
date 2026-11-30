@@ -7,6 +7,7 @@ from app.database.db import close_db
 from app.api.tts import router as tts_router
 from app.api.voices import router as voices_router
 from app.routers.stories import router as story_router
+from app.services.account_cleanup import watch_accounts
 from app.services.chatterbox_client import colab_configured
 from app.services.gpu_status import gpu_status, watch_gpu
 from app.services.story_audio_store import mark_interrupted
@@ -53,6 +54,8 @@ async def resume_voice_prep():
     _background_tasks.append(asyncio.create_task(watch_story_files()))
     # Deletes expired refresh tokens for all users, once a day.
     _background_tasks.append(asyncio.create_task(watch_refresh_tokens()))
+    # Deletes accounts whose "Delete in 7 days" is over, every hour.
+    _background_tasks.append(asyncio.create_task(watch_accounts()))
 
 @app.on_event("shutdown")
 async def shutdown_event():

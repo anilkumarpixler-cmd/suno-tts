@@ -19,6 +19,16 @@ from app.schemas.auth import (
     LoginRequest,
     LoginResponse,
     RefreshRequest,
+    ChangePasswordRequest,
+    UpdateProfileRequest,
+    DeleteAccountRequest,
+    DeleteAccountResponse,
+)
+from app.services.account_cleanup import (
+    DELETE_GRACE_DAYS,
+    delete_account,
+    end_all_logins,
+    is_paused,
 )
 
 from app.core.security import (
@@ -124,7 +134,48 @@ async def login(request: Request, user: LoginRequest, db: AsyncSession = Depends
         )
 
     login_ok(email)
-    return await _tokens(existing_user, db)
+
+    # Logging in again ends a Deactivate or a planned delete. The app asks first: these answer 409
+    # (not 401, which the app reads as a wrong password / expired token; sent only after the
+    # password was right) with a `code`, and the app logs in again with `reactivate` once the user
+    # agrees.
+    restored = None
+    now = datetime.now(timezone.utc)
+    if existing_user.delete_after is not None:
+        if existing_user.delete_after <= now:
+            # Its 7 days are over and the hourly sweep has not run yet: deleted now.
+            await delete_account(db, existing_user)
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid email or password",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        if not user.reactivate:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "deletion_pending",
+                    "message": "This account will be deleted",
+                    "delete_after": existing_user.delete_after.isoformat(),
+                },
+            )
+        existing_user.delete_after = None
+        existing_user.deactivated_at = None
+        restored = "deletion_cancelled"
+    elif existing_user.deactivated_at is not None:
+        still_paused = is_paused(existing_user, now)
+        if still_paused and not user.reactivate:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "deactivated", "message": "This account is deactivated"},
+            )
+        existing_user.deactivated_at = None
+        # A pause older than 7 days had already ended by itself: nothing to say.
+        restored = "reactivated" if still_paused else None
+
+    reply = await _tokens(existing_user, db)
+    reply["account_restored"] = restored
+    return reply
 
 
 @router.post("/refresh", response_model=LoginResponse, status_code=200)
@@ -163,7 +214,8 @@ async def refresh(body: RefreshRequest, db: AsyncSession = Depends(get_db)):
     # so a login from before this change keeps working.
 
     user = await user_from_subject(db, payload["sub"])
-    if user is None:
+    # Deactivated / waiting to be deleted: only a login (with the password) brings it back.
+    if user is None or is_paused(user):
         raise _login_again()
     return await _tokens(user, db)
 
@@ -182,6 +234,104 @@ async def logout(body: RefreshRequest, db: AsyncSession = Depends(get_db)):
     return Response(status_code=204)
 
 
+@router.post("/change-password", response_model=LoginResponse, status_code=200)
+@limiter.limit("5/minute")
+async def change_password(
+    request: Request,
+    body: ChangePasswordRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    # Wrong current passwords count with failed logins for this email: a stolen session can't
+    # be used to guess the password either.
+    email = current_user.email
+    if login_locked(email):
+        raise HTTPException(status_code=429, detail="Too many failed attempts. Try again in 15 minutes.")
+
+    # 400, not 401: the app reads a 401 as "access token expired" and refreshes it.
+    if not verify_password(body.current_password, current_user.password_hash):
+        login_failed(email)
+        raise HTTPException(status_code=400, detail="Current password is incorrect")
+    if body.new_password == body.current_password:
+        raise HTTPException(status_code=400, detail="New password must be different from the current one")
+
+    login_ok(email)
+    current_user.password_hash = hash_password(body.new_password)
+
+    # Every login of this user ends (other phones too): whoever had the old password is out once
+    # their short-lived access token runs out. This phone gets new tokens below.
+    await db.execute(
+        update(RefreshToken)
+        .where(RefreshToken.user_id == current_user.id, RefreshToken.revoked.is_(False))
+        .values(revoked=True, revoked_at=datetime.now(timezone.utc))
+    )
+    reply = await _tokens(current_user, db)
+    # Saved before the reply: the app keeps only the new tokens.
+    await db.commit()
+    return reply
+
+
+@router.post("/deactivate", status_code=204)
+async def deactivate_account(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    # My account → Deactivate: every login of this user ends (other phones too) and its tokens are
+    # refused until the user logs in again, which reactivates it. Voices and stories stay.
+    current_user.deactivated_at = datetime.now(timezone.utc)
+    await end_all_logins(db, current_user.id)
+    await db.commit()
+    return Response(status_code=204)
+
+
+@router.post("/delete-account", response_model=DeleteAccountResponse, status_code=200)
+@limiter.limit("5/minute")
+async def delete_my_account(
+    request: Request,
+    body: DeleteAccountRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    # Wrong passwords count with failed logins for this email, as on Change password.
+    email = current_user.email
+    if login_locked(email):
+        raise HTTPException(status_code=429, detail="Too many failed attempts. Try again in 15 minutes.")
+    # 400, not 401: the app reads a 401 as "access token expired" and refreshes it.
+    if not verify_password(body.password, current_user.password_hash):
+        login_failed(email)
+        raise HTTPException(status_code=400, detail="Password is incorrect")
+    login_ok(email)
+
+    # Delete permanently = deleted DELETE_GRACE_DAYS from now by the hourly sweep
+    # (app/services/account_cleanup.py), never at once. Logged out everywhere now; a login before
+    # delete_after cancels it. Asked again while already planned: the first date stays.
+    delete_after = current_user.delete_after or datetime.now(timezone.utc) + timedelta(
+        days=DELETE_GRACE_DAYS
+    )
+    current_user.delete_after = delete_after
+    await end_all_logins(db, current_user.id)
+    await db.commit()
+    return DeleteAccountResponse(delete_after=delete_after)
+
+
 @router.get("/me",response_model=UserResponse)
 async def get_current_user_info(current_user:User =Depends(get_current_user)):
+    return current_user
+
+
+@router.patch("/me", response_model=UserResponse)
+async def update_profile(
+    body: UpdateProfileRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    # Edit account: a new name, saved on the server so every phone (and the next login) shows it.
+    # Spaces tidied as the app does ("Mangal   Singh" → "Mangal Singh"). 400, never 401: the app
+    # reads a 401 as "access token expired".
+    name = " ".join(body.name.split())
+    if len(name) < 3:
+        raise HTTPException(status_code=400, detail="Name must be at least 3 characters")
+    current_user.name = name
+    await db.commit()
+    await db.refresh(current_user)
     return current_user

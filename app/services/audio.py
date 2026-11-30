@@ -19,18 +19,21 @@ from app.store import RECORDINGS_DIR, ROOT, TTS_DIR, ensure_dirs
 logger = logging.getLogger("uvicorn.error")
 
 # Bump when prompt/chunk processing changes so cached story audio is regenerated.
-AUDIO_PIPELINE_VERSION = "4"
+AUDIO_PIPELINE_VERSION = "5"
 
-# Chatterbox clones the prompt's room noise along with the voice. Removing rumble, the
-# ~100 Hz mains hum and steady hiss (and trimming the ends) cut the noisy lead-in at the
-# start of each generated chunk from 90-200 ms to ~20 ms in A/B tests on Colab.
-PROMPT_FILTER = (   
+# Chatterbox clones the prompt's room noise along with the voice. Removing rumble and the
+# ~100 Hz mains hum (and trimming the ends) cut the noisy lead-in at the start of each
+# generated chunk from 90-200 ms to ~20 ms in A/B tests on Colab. No afftdn: RNNoise already
+# cleaned the recording on arrival, and afftdn on top of it dropped the speech ~40 dB, so the
+# -45 dB trims left an empty prompt and the GPU enroll failed.
+PROMPT_FILTER = (
     "highpass=f=70,"
     "bandreject=f=100:width_type=h:w=12,"
-    "afftdn=nr=12:nf=-45,"
     "silenceremove=start_periods=1:start_threshold=-45dB,areverse,"
     "silenceremove=start_periods=1:start_threshold=-45dB,areverse"
 )
+# A shorter cleaned prompt means the filter cut the speech: the recording is used instead.
+MIN_PROMPT_SECONDS = 3.0
 
 # Silence appended to every chunk except the last, so a chunk change sounds like a full stop.
 CHUNK_PAUSE_MS = 10
@@ -283,6 +286,14 @@ def compress_story_wav(wav: Path) -> Path:
     )
 
 
+def _long_enough(path: Path) -> bool:
+    # A header-only wav (0 samples) still has a size, so its length is checked.
+    try:
+        return float(WAVE(path).info.length) >= MIN_PROMPT_SECONDS
+    except Exception:
+        return False
+
+
 def prepare_prompt_wav(source: Path) -> Path:
     """Cleaned 24 kHz mono WAV of a voice recording (any format ffmpeg reads) for cloning
     (`<name>.prompt.wav`), rebuilt when the recording changes. Falls back to the original file if
@@ -303,9 +314,10 @@ def prepare_prompt_wav(source: Path) -> Path:
             check=True,
             capture_output=True,
         )
-        if tmp.exists() and tmp.stat().st_size > 0:
+        if tmp.exists() and _long_enough(tmp):
             tmp.replace(dest)
             return dest
+        print(f"[audio] cleaned prompt too short, using original: {source.name}", flush=True)
     except Exception as error:
         print(f"[audio] prompt cleanup failed, using original: {error}", flush=True)
     tmp.unlink(missing_ok=True)

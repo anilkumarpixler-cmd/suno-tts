@@ -7,6 +7,7 @@ from app.database.db import get_db
 from app.models.user import User
 
 from app.core.security import ACCESS_TOKEN_TYPE, token_subject
+from app.services.account_cleanup import is_paused
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -37,5 +38,9 @@ async def get_current_user(
     user = await user_from_subject(db, sub)
     if user is None:
         raise _unauthorized("User not found")
+    # Deactivated or waiting to be deleted: its logins ended, so a phone still holding an access
+    # token is sent back to Login (logging in again reactivates it).
+    if is_paused(user):
+        raise _unauthorized("Please log in again")
 
     return user
