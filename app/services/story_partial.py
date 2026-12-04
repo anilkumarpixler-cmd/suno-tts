@@ -13,7 +13,7 @@ from io import BytesIO
 from pathlib import Path
 
 from app.services import storage, story_audio_store
-from app.services.audio import STORY_FLAC_ARGS, _ffmpeg_bin, _ffmpeg_encode, concat_wav_bytes
+from app.services.audio import FFMPEG_TIMEOUT_S, STORY_FLAC_ARGS, _ffmpeg_bin, _ffmpeg_encode, concat_wav_bytes
 
 PARTIAL_NAME = "partial.flac"
 
@@ -85,6 +85,7 @@ def unpack(flac: Path, samples: list[int], folder: Path) -> int:
             [ffmpeg, "-y", "-loglevel", "error", "-i", str(flac), "-c:a", "pcm_s16le", str(joined)],
             check=True,
             capture_output=True,
+            timeout=FFMPEG_TIMEOUT_S,
         )
         with wave.open(str(joined), "rb") as src:
             if src.getnframes() != sum(samples):
@@ -115,6 +116,15 @@ async def delete_partial(story_key: str, key: str) -> None:
         await asyncio.to_thread(storage.delete_file, key)
     except Exception as error:
         print(f"[partial] {story_key[:8]}: could not delete {key}: {error}", flush=True)
+
+
+async def _bucket_has(story_key: str, key: str) -> bool:
+    # True when the check itself fails (network): then the copy is kept, never dropped by mistake.
+    try:
+        return await asyncio.to_thread(storage.exists, key)
+    except Exception as error:
+        print(f"[partial] {story_key[:8]}: could not check {key}: {error}", flush=True)
+        return True
 
 
 async def pack_left_story(story_key: str, folder: Path, busy: Callable[[str], bool]) -> bool:
@@ -168,16 +178,21 @@ async def restore_partial(story_key: str, folder: Path) -> int:
             return 0
         key, samples = partial
         flac = folder / PARTIAL_NAME
-        restored = 0
         try:
             await asyncio.to_thread(storage.download_file, key, flac)
             restored = await asyncio.to_thread(unpack, flac, samples, folder)
             print(f"[partial] {story_key[:8]}: restored {restored} chunks from {key}", flush=True)
         except Exception as error:
-            print(f"[partial] {story_key[:8]}: could not restore {key}, generating again: {error}", flush=True)
+            # Kept in the bucket: the next play tries again. A leftover copy is removed when the
+            # story is finished (_finish_story) or replaced by the next pack.
+            print(f"[partial] {story_key[:8]}: could not restore {key}, kept in bucket: {error}", flush=True)
+            if not await _bucket_has(story_key, key):
+                # Already gone from the bucket: the row points at nothing.
+                await story_audio_store.clear_partial(story_key)
+            return 0
         finally:
             flac.unlink(missing_ok=True)
-        # The chunks are local again (or lost): the bucket copy is no longer needed.
+        # The chunks are local again: the bucket copy is no longer needed.
         await story_audio_store.clear_partial(story_key)
         await delete_partial(story_key, key)
         return restored

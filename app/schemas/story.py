@@ -24,3 +24,16 @@ class StoryResponse(BaseModel):
     created_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class StoryListItem(BaseModel):
+    """One row of GET /api/stories: no `content` (the full text comes from GET /api/stories/{id})."""
+
+    id: int
+    title: str
+    age: int | None
+    language: str
+    story_type: str | None
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)

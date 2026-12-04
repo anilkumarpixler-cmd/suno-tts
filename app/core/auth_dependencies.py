@@ -3,10 +3,10 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database.db import get_db
-from app.models.user import User
+from app.database.db import sessionLocal
+from app.models.user import USER_ACTIVE, User
 
-from app.core.security import ACCESS_TOKEN_TYPE, token_subject
+from app.core.security import ACCESS_TOKEN_TYPE, decode_token, token_subject
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -23,8 +23,7 @@ async def user_from_subject(db: AsyncSession, sub: str) -> User | None:
 
 
 async def get_current_user(
-        credentials:HTTPAuthorizationCredentials = Depends(bearer_scheme),
-        db:AsyncSession =Depends(get_db)
+        credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
 ):
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise _unauthorized()
@@ -34,8 +33,27 @@ async def get_current_user(
     if sub is None:
         raise _unauthorized()
 
-    user = await user_from_subject(db, sub)
+    # A short session of its own: the connection goes back to the pool before the
+    # route waits on the GPU, instead of staying open until the request ends.
+    async with sessionLocal() as db:
+        user = await user_from_subject(db, sub)
+
     if user is None:
         raise _unauthorized("User not found")
+    # Deactivated: an access token made before that stops working at once.
+    if user.status != USER_ACTIVE:
+        raise _unauthorized("Please log in again")
 
     return user
+
+
+def current_session_id(
+        credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+) -> int | None:
+    """The login (login_activity id, the token's `sid`) the request comes from. None: a token
+    made before logins were saved. Use with get_current_user, which checks the token."""
+    if credentials is None:
+        return None
+    payload = decode_token(credentials.credentials, ACCESS_TOKEN_TYPE)
+    sid = payload.get("sid") if payload else None
+    return sid if isinstance(sid, int) else None

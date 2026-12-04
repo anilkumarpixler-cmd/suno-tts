@@ -35,3 +35,5 @@ data/recordings/
 # Claude Code rules and skills
 CLAUDE.md
 .claude/
+
+/data/GeoLite2-City.mmdb

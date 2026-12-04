@@ -1,7 +1,59 @@
 import asyncio
+import threading
 
-from app.services import story_stream
+import pytest
+import redis
+import redis.asyncio as aioredis
+
+from app.core.redis import REDIS_URL
+from app.services import gpu_queue, story_stream
 from app.services.story_stream import story_cache_key, wait_for_story_file
+
+TEST_PREFIX = "test:gpu"
+
+
+def _redis_reachable() -> bool:
+    if not REDIS_URL:
+        return False
+    try:
+        return bool(redis.from_url(REDIS_URL, socket_connect_timeout=1).ping())
+    except Exception:
+        return False
+
+
+REDIS_UP = _redis_reachable()
+
+
+def _clear_test_keys() -> None:
+    client = redis.from_url(REDIS_URL)
+    keys = list(client.scan_iter(f"{TEST_PREFIX}:*"))
+    if keys:
+        client.delete(*keys)
+
+
+@pytest.fixture(
+    autouse=True,
+    params=["memory", pytest.param("redis", marks=pytest.mark.skipif(not REDIS_UP, reason="Redis not reachable"))],
+)
+def queue_backend(request, monkeypatch):
+    """Every test runs on the memory queue, then on the Redis queue (own keys, removed after)."""
+    # Each asyncio.run has its own loop: no GPU loop or job may carry over from another test.
+    # These tests are written for 2 GPU slots, whatever GPU_SLOTS is in .env.
+    monkeypatch.setattr(story_stream, "GPU_COUNT", 2)
+    monkeypatch.setattr(story_stream, "_work", None)
+    monkeypatch.setattr(story_stream, "_gpu_tasks", [])
+    monkeypatch.setattr(story_stream, "_jobs", {})
+    monkeypatch.setattr(story_stream, "_workers", {})
+    if request.param == "memory":
+        monkeypatch.setattr(story_stream, "_queue", gpu_queue.MemoryQueue())
+        yield "memory"
+        return
+    _clear_test_keys()
+    client = aioredis.from_url(REDIS_URL, decode_responses=True)
+    queue = gpu_queue.RedisQueue(client, TEST_PREFIX, on_fail=story_stream._queue_failed)
+    monkeypatch.setattr(story_stream, "_queue", queue)
+    yield "redis"
+    _clear_test_keys()
 
 
 def test_story_cache_key_is_stable() -> None:
@@ -63,7 +115,8 @@ def test_cancel_story_stream_stops_worker_without_error(tmp_path, monkeypatch) -
     monkeypatch.setattr(story_stream, "TTS_DIR", tmp_path)
 
     async def fake_chunk(chunk_text, language, prompt_wav_path, is_last) -> bytes:
-        if chunk_text.startswith("First"):
+        # The first START_CHUNKS are quick: a play request waits for them.
+        if chunk_text.startswith(("First", "Second")):
             return b"RIFF"
         await asyncio.sleep(30)  # stands in for a slow Colab chunk
         return b"RIFF"
@@ -82,7 +135,8 @@ def test_cancel_story_stream_stops_worker_without_error(tmp_path, monkeypatch) -
         assert key not in story_stream._workers
         assert story_stream.story_stream_error(key) is None
         assert story_stream.story_stream_chunk_exists(key, 0)
-        assert not story_stream.story_stream_chunk_exists(key, 1)
+        assert story_stream.story_stream_chunk_exists(key, 1)
+        assert not story_stream.story_stream_chunk_exists(key, 2)
         # Nothing left to cancel.
         assert story_stream.cancel_story_stream(key) is False
 
@@ -91,12 +145,8 @@ def test_cancel_story_stream_stops_worker_without_error(tmp_path, monkeypatch) -
 
 def _fresh_scheduler(tmp_path, monkeypatch) -> None:
     # Each asyncio.run has its own loop: start every test with an empty queue and no workers.
+    # The queue, GPU loops, jobs and workers are reset by the queue_backend fixture.
     monkeypatch.setattr(story_stream, "TTS_DIR", tmp_path)
-    monkeypatch.setattr(story_stream, "_pending", [])
-    monkeypatch.setattr(story_stream, "_work", None)
-    monkeypatch.setattr(story_stream, "_gpu_tasks", [])
-    monkeypatch.setattr(story_stream, "_jobs", {})
-    monkeypatch.setattr(story_stream, "_workers", {})
     monkeypatch.setattr(story_stream, "_plays", {})
     monkeypatch.setattr(story_stream, "_cancelled_plays", story_stream.OrderedDict())
     # No bucket or database: "already made" is only the local final.wav here.
@@ -106,7 +156,8 @@ def _fresh_scheduler(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(story_stream, "_device_prefetches", {})
 
     async def fake_chunk(chunk_text, language, prompt_wav_path, is_last) -> bytes:
-        if chunk_text.startswith("First"):
+        # The first START_CHUNKS are quick: a play request waits for them.
+        if chunk_text.startswith(("First", "Second")):
             return b"RIFF"
         await asyncio.sleep(30)  # stands in for a slow Colab chunk
         return b"RIFF"
@@ -275,6 +326,53 @@ def test_device_starting_another_story_stops_the_previous_one(tmp_path, monkeypa
     asyncio.run(scenario())
 
 
+def test_listener_leaving_during_merge_still_finishes_the_story(tmp_path, monkeypatch) -> None:
+    # Every chunk is made and the merge is running when the listener leaves: the story must still
+    # be finished (compressed, uploaded, marked ready), never marked partial.
+    _fresh_scheduler(tmp_path, monkeypatch)
+    monkeypatch.setattr(story_stream, "chunk_story", lambda text: ["First chunk.", "Second chunk."])
+    monkeypatch.setattr(story_stream, "_finish_tasks", set())
+    merging = asyncio.Event()
+    release = threading.Event()
+    loops: list[asyncio.AbstractEventLoop] = []
+    finished: list[str] = []
+    partial: list[str] = []
+
+    def slow_merge(paths, dest):
+        loops[0].call_soon_threadsafe(merging.set)
+        release.wait(5)
+        dest.write_bytes(b"RIFF")
+        return dest
+
+    async def fake_finish(story_key, final_path, chunk_count) -> None:
+        finished.append(story_key)
+
+    async def fake_partial(story_key) -> None:
+        partial.append(story_key)
+
+    monkeypatch.setattr(story_stream, "_merge_chunk_wavs", slow_merge)
+    monkeypatch.setattr(story_stream, "_finish_story", fake_finish)
+    monkeypatch.setattr(story_stream.story_audio_store, "mark_partial", fake_partial)
+
+    async def scenario() -> None:
+        loops.append(asyncio.get_running_loop())
+        output = await story_stream.start_story_stream("story", "English", "v1", "default", "prompt.wav")
+        key = output["key"]
+        worker = story_stream._workers[key]
+        await asyncio.wait_for(merging.wait(), 5)
+        # The listener leaves while final.wav is being written.
+        story_stream.cancel_story_stream(key, include_first=True)
+        await asyncio.gather(worker, return_exceptions=True)
+        assert worker.cancelled()
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*story_stream._finish_tasks), 5)
+        assert finished == [key]
+        assert partial == []
+        assert story_stream.story_stream_final_path(key).exists()
+
+    asyncio.run(scenario())
+
+
 def test_story_another_device_listens_to_keeps_generating(tmp_path, monkeypatch) -> None:
     _fresh_scheduler(tmp_path, monkeypatch)
 
@@ -367,5 +465,85 @@ def test_prefetch_gpu_helps_playing_story_when_idle(tmp_path, monkeypatch) -> No
             story_stream._submit_chunk("playing", index, playing, "English", "prompt.wav", story_stream.PRIO_ACTIVE)
         await asyncio.sleep(0.05)
         assert _running("playing") == [0, 1]
+
+    asyncio.run(scenario())
+
+
+def _queued(story_key: str, index: int = 1, priority: int = story_stream.PRIO_ACTIVE, started: bool = False):
+    return story_stream._ChunkJob(
+        story_key, index, "text", "English", "prompt.wav", False, priority, None, started=started
+    )
+
+
+def test_gpu_queue_full_counts_waiting_stories(monkeypatch) -> None:
+    monkeypatch.setattr(story_stream, "MAX_WAITING_STORIES", 2)
+    monkeypatch.setattr(story_stream, "_device_stories", {"phone": "mine"})
+    jobs = {
+        ("a", 1): _queued("a", 1),
+        ("a", 2): _queued("a", 2),  # same story: counted once
+        ("p", 0): _queued("p", 0, story_stream.PRIO_PREFETCH),  # prefetch: not counted
+        ("g", 1): _queued("g", 1, started=True),  # on a GPU already: not waiting
+    }
+    monkeypatch.setattr(story_stream, "_jobs", jobs)
+    assert not story_stream.gpu_queue_full("new")
+    jobs[("b", 0)] = _queued("b", 0, story_stream.PRIO_FIRST)
+    assert story_stream.gpu_queue_full("new")
+    # A story already waiting always continues, and the phone's own story is about to be stopped.
+    assert not story_stream.gpu_queue_full("a")
+    jobs[("b", 0)] = _queued("mine", 0)
+    assert not story_stream.gpu_queue_full("new", "phone")
+    assert story_stream.gpu_queue_full("new", "other phone")
+    monkeypatch.setattr(story_stream, "MAX_WAITING_STORIES", 0)
+    assert not story_stream.gpu_queue_full("new")
+
+
+def test_redis_failing_moves_the_queue_to_memory(tmp_path, monkeypatch, queue_backend) -> None:
+    # Redis stops answering mid-run: queued chunks move to memory and are still made.
+    _fresh_scheduler(tmp_path, monkeypatch)
+
+    async def scenario() -> None:
+        # Nothing listens on port 1: the first write to it fails.
+        down = aioredis.from_url("redis://localhost:1/0", socket_connect_timeout=0.5)
+        monkeypatch.setattr(
+            story_stream, "_queue", gpu_queue.RedisQueue(down, TEST_PREFIX, on_fail=story_stream._queue_failed)
+        )
+        chunks = ["First chunk.", "Second chunk."]
+        story_stream.story_stream_dir("k").mkdir(parents=True, exist_ok=True)
+        futures = [
+            story_stream._submit_chunk("k", index, chunks, "English", "prompt.wav", story_stream.PRIO_FIRST)
+            for index in range(2)
+        ]
+        paths = await asyncio.wait_for(asyncio.gather(*futures), 5)
+        assert [path.name for path in paths] == ["chunk_0.wav", "chunk_1.wav"]
+        assert isinstance(story_stream._queue, gpu_queue.MemoryQueue)
+        await down.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_redis_queue_holds_the_waiting_chunks(tmp_path, monkeypatch, queue_backend) -> None:
+    if queue_backend != "redis":
+        pytest.skip("Redis only")
+    _fresh_scheduler(tmp_path, monkeypatch)
+
+    async def scenario() -> None:
+        _keep_gpus_busy()
+        playing = ["Slow one.", "Slow two.", "Slow three."]
+        story_stream._submit_chunk("playing", 2, playing, "English", "prompt.wav", story_stream.PRIO_ACTIVE)
+        await asyncio.sleep(0.1)
+        client = aioredis.from_url(REDIS_URL, decode_responses=True)
+        try:
+            # Both GPUs are on "other": the playing story's chunk waits in Redis, with its data.
+            assert await client.zrange(f"{TEST_PREFIX}:queue:{story_stream.PRIO_ACTIVE}", 0, -1) == ["playing:2"]
+            data = await client.hgetall(f"{TEST_PREFIX}:job:playing:2")
+            assert data["text"] == "Slow three." and data["state"] == "queued"
+            assert (await client.hgetall(f"{TEST_PREFIX}:job:other:0"))["state"] == "started"
+            # Cancelled: gone from Redis too.
+            story_stream.cancel_story_stream("playing", include_first=True)
+            await asyncio.sleep(0.1)
+            assert await client.zrange(f"{TEST_PREFIX}:queue:{story_stream.PRIO_ACTIVE}", 0, -1) == []
+            assert not await client.exists(f"{TEST_PREFIX}:job:playing:2")
+        finally:
+            await client.aclose()
 
     asyncio.run(scenario())

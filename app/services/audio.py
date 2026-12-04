@@ -26,6 +26,10 @@ PROMPT_FILTER = (
     "silenceremove=start_periods=1:start_threshold=-45dB,areverse"
 )
 
+# The longest any ffmpeg run may take. Past it, ffmpeg is killed and the call fails like any
+# other ffmpeg error, so one broken file never holds a story (or a thread) forever.
+FFMPEG_TIMEOUT_S = 300
+
 # Silence appended to every chunk except the last, so a chunk change sounds like a full stop.
 CHUNK_PAUSE_MS = 10
 _FRAME_MS = 10
@@ -233,6 +237,7 @@ def _ffmpeg_encode(source: Path, dest: Path, codec_args: list[str]) -> Path | No
             [ffmpeg, "-y", "-loglevel", "error", "-i", str(source), *codec_args, str(tmp)],
             check=True,
             capture_output=True,
+            timeout=FFMPEG_TIMEOUT_S,
         )
         if tmp.exists() and tmp.stat().st_size > 0:
             tmp.replace(dest)
@@ -272,6 +277,7 @@ def prepare_prompt_wav(source: Path) -> Path:
              "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le", str(tmp)],
             check=True,
             capture_output=True,
+            timeout=FFMPEG_TIMEOUT_S,
         )
         if tmp.exists() and tmp.stat().st_size > 0:
             tmp.replace(dest)

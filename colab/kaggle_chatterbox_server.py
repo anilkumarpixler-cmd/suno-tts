@@ -4,8 +4,8 @@ Paste into the Kaggle cell that starts with %%writefile /kaggle/working/chatterb
 and start it the same way as before (same uvicorn command, port and tunnel).
 
 Two roles in one file:
-- front (default): what uvicorn starts. Loads no model. Starts one worker process per GPU and
-  sends each chunk to a free worker. Keeps the one public URL, so the backend is unchanged.
+- front (default): what uvicorn starts. Loads no model. Starts WORKERS_PER_GPU worker processes
+  per GPU (default 2) and sends each chunk to a free worker. Keeps the one public URL, so the backend is unchanged.
 - worker (SUNO_ROLE=worker): one Chatterbox model on one GPU (CUDA_VISIBLE_DEVICES=<i>).
 
 Why: with both models in one process, the two generation threads take turns on Python's GIL,
@@ -26,6 +26,8 @@ SECRET = os.environ.get("COLAB_TTS_SECRET", "").strip()
 ROLE = os.environ.get("SUNO_ROLE", "front").strip().lower()
 WORKER_GPU = os.environ.get("WORKER_GPU", "0")
 WORKER_BASE_PORT = int(os.environ.get("WORKER_BASE_PORT", "8100"))
+# Worker processes (one model each) per GPU. One worker leaves a T4 ~30% idle and uses ~4 GB VRAM.
+WORKERS_PER_GPU = max(1, int(os.environ.get("WORKERS_PER_GPU", "2")))
 CHATTERBOX_SRC = "/kaggle/working/chatterbox/src"
 app = FastAPI(title="Suno Chatterbox Colab", version="2.0.0")
 
@@ -173,14 +175,17 @@ if ROLE == "worker":
             raise HTTPException(500, f"Chatterbox failed: {error}") from error
 
 else:
-    # ---------------- Front: the public server, one worker process per GPU ----------------
+    # ---------------- Front: the public server, WORKERS_PER_GPU worker processes per GPU ----------------
     import httpx
 
-    WORKERS = []  # worker base URLs, one per GPU
+    WORKERS = []  # worker base URLs, WORKERS_PER_GPU per GPU
+    WORKER_GPUS = []  # GPU index of each worker in WORKERS
     PROCS = []  # worker processes
     READY = []  # worker URLs that have loaded their model
     FAILED = []  # worker URLs that crashed twice while starting
-    FREE = None  # asyncio.Queue of ready, idle worker URLs
+    IDLE = []  # ready, idle worker URLs
+    BUSY_PER_GPU = {}  # GPU index -> workers on it that are making a request now
+    WORKER_FREED = None  # asyncio.Condition: a worker became idle
     CLIENT = None
     CONDS_BYTES = {}  # voice key -> saved Conditionals, sent to every worker
     VOICE_LOCKS = {}  # voice key -> lock, so a voice is prepared only once
@@ -193,15 +198,15 @@ else:
         except Exception:
             return 0
 
-    def _spawn_worker(index, port):
+    def _spawn_worker(gpu, port):
         here = Path(__file__).resolve().parent
         paths = [CHATTERBOX_SRC] if Path(CHATTERBOX_SRC).is_dir() else []
         paths += [str(here), os.environ.get("PYTHONPATH", "")]
         env = dict(
             os.environ,
             SUNO_ROLE="worker",
-            WORKER_GPU=str(index),
-            CUDA_VISIBLE_DEVICES=str(index),
+            WORKER_GPU=str(gpu),
+            CUDA_VISIBLE_DEVICES=str(gpu),
             COLAB_TTS_SECRET="",  # workers listen on 127.0.0.1 only; the front checks the secret
             PYTHONPATH=os.pathsep.join(p for p in paths if p),
         )
@@ -214,19 +219,20 @@ else:
         if response.status_code != 200:
             raise RuntimeError(f"worker {url} restore failed ({response.status_code}): {response.text[:200]}")
 
-    async def _wait_ready(index, url, port):
-        proc = _spawn_worker(index, port)
+    async def _wait_ready(index, gpu, url, port):
+        name = f"worker {index} (GPU {gpu})"
+        proc = _spawn_worker(gpu, port)
         PROCS.append(proc)
         restarted = False
         while True:
             if proc.poll() is not None:
-                print("worker GPU", index, "exited with code", proc.returncode, flush=True)
+                print(name, "exited with code", proc.returncode, flush=True)
                 if restarted:
                     FAILED.append(url)
                     return
                 # One retry covers a one-off startup race (for example a shared download folder).
-                print("front: restarting worker GPU", index, flush=True)
-                proc = _spawn_worker(index, port)
+                print("front: restarting", name, flush=True)
+                proc = _spawn_worker(gpu, port)
                 PROCS.append(proc)
                 restarted = True
             with contextlib.suppress(Exception):
@@ -239,17 +245,42 @@ else:
         for voice_key in list(CONDS_BYTES):
             with contextlib.suppress(Exception):
                 await _send_conds(url, voice_key)
-        FREE.put_nowait(url)
-        print("front: worker GPU", index, "ready", flush=True)
+        await _give_back(url, was_busy=False)
+        print("front:", name, "ready", flush=True)
+
+    def _gpu_of(url):
+        return WORKER_GPUS[WORKERS.index(url)]
+
+    async def _take_worker():
+        """Wait for an idle worker, picking one on the GPU with the least work right now, so
+        requests spread over all GPUs instead of filling one GPU first."""
+        async with WORKER_FREED:
+            await WORKER_FREED.wait_for(lambda: bool(IDLE))
+            url = min(IDLE, key=lambda u: BUSY_PER_GPU.get(_gpu_of(u), 0))
+            IDLE.remove(url)
+            gpu = _gpu_of(url)
+            BUSY_PER_GPU[gpu] = BUSY_PER_GPU.get(gpu, 0) + 1
+            return url
+
+    async def _give_back(url, was_busy=True):
+        async with WORKER_FREED:
+            if was_busy:
+                gpu = _gpu_of(url)
+                BUSY_PER_GPU[gpu] = max(0, BUSY_PER_GPU.get(gpu, 0) - 1)
+            IDLE.append(url)
+            WORKER_FREED.notify()
 
     @app.on_event("startup")
     async def _front_startup():
-        global CLIENT, FREE, GPU_COUNT
+        global CLIENT, WORKER_FREED, GPU_COUNT
         CLIENT = httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=10.0))
-        FREE = asyncio.Queue()
+        WORKER_FREED = asyncio.Condition()
         GPU_COUNT = _gpu_count()
-        for index in range(max(1, GPU_COUNT)):
-            WORKERS.append(f"http://127.0.0.1:{WORKER_BASE_PORT + index}")
+        for gpu in range(max(1, GPU_COUNT)):
+            for _ in range(WORKERS_PER_GPU):
+                WORKERS.append(f"http://127.0.0.1:{WORKER_BASE_PORT + len(WORKERS)}")
+                WORKER_GPUS.append(gpu)
+        print("front:", len(WORKERS), "workers,", WORKERS_PER_GPU, "per GPU", flush=True)
         # Don't block startup: requests wait for a free worker until one has loaded.
         asyncio.create_task(_start_workers())
 
@@ -258,8 +289,9 @@ else:
         # folders (FileExistsError on /root/.pkuseg). Later workers load from the cache.
         for index, url in enumerate(WORKERS):
             port = WORKER_BASE_PORT + index
-            print("front: starting worker GPU", index, "on port", port, flush=True)
-            await _wait_ready(index, url, port)
+            gpu = WORKER_GPUS[index]
+            print("front: starting worker", index, "on GPU", gpu, "port", port, flush=True)
+            await _wait_ready(index, gpu, url, port)
 
     @app.on_event("shutdown")
     async def _front_shutdown():
@@ -276,7 +308,7 @@ else:
         async with lock:
             if voice_key in CONDS_BYTES:
                 return voice_key
-            url = await FREE.get()
+            url = await _take_worker()
             try:
                 files = {"audio": (filename or "prompt.wav", prompt_bytes, "application/octet-stream")}
                 response = await CLIENT.post(f"{url}/voice", files=files)
@@ -287,7 +319,7 @@ else:
                     raise HTTPException(500, f"Voice conds missing on worker: {response.text[:200]}")
                 CONDS_BYTES[voice_key] = response.content
             finally:
-                FREE.put_nowait(url)
+                await _give_back(url)
             others = [other for other in list(READY) if other != url]
             await asyncio.gather(*(_send_conds(other, voice_key) for other in others))
             return voice_key
@@ -356,7 +388,7 @@ else:
         if not voice_key or voice_key not in CONDS_BYTES:
             raise HTTPException(404, "Voice not found")
         form = {"text": text, "language_id": language_id, "voice_key": voice_key}
-        url = await FREE.get()  # waits until a worker is free
+        url = await _take_worker()  # waits until a worker is free; least-busy GPU first
         try:
             response = await CLIENT.post(f"{url}/generate", data=form)
             if response.status_code == 404 and voice_key in CONDS_BYTES:
@@ -366,7 +398,7 @@ else:
         except Exception as error:
             raise HTTPException(500, f"Worker failed: {error}") from error
         finally:
-            FREE.put_nowait(url)
+            await _give_back(url)
         return Response(
             content=response.content,
             status_code=response.status_code,

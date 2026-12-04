@@ -15,7 +15,6 @@ class StoryAudio(Base):
             "status IN ('generating','partial','ready','failed','cancelled')",
             name="ck_story_audios_status",
         ),
-        Index("ix_story_audios_device", "device_id", text("created_at DESC")),
         # Small index for resume and cleanup jobs.
         Index(
             "ix_story_audios_pending", "updated_at",
@@ -41,25 +40,12 @@ class StoryAudio(Base):
         String(50), nullable=False
     )
 
-    device_id: Mapped[str] = mapped_column(
-        String(64), nullable=False
-    )
-
     status: Mapped[str] = mapped_column(
         String(12), nullable=False, server_default="generating"
     )
 
     chunk_count: Mapped[int] = mapped_column(
         SmallInteger, nullable=False, server_default="0"
-    )
-
-    chunks_done: Mapped[int] = mapped_column(
-        SmallInteger, nullable=False, server_default="0"
-    )
-
-    # Saved only when partial; NULL once ready.
-    chunks: Mapped[list[str] | None] = mapped_column(
-        JSONB, nullable=True
     )
 
     # Relative to data/tts/ (e.g. "story_streams/ab/<key>/final.wav"); the audio stays on disk.

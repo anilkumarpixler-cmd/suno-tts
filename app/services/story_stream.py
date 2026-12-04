@@ -2,9 +2,8 @@ from __future__ import annotations
 
 
 import asyncio
-import bisect
 import hashlib
-import itertools
+import os
 import time
 import wave
 from collections import OrderedDict
@@ -13,7 +12,7 @@ from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
 from typing import Any
-from app.services import hls, storage, story_audio_store, story_partial
+from app.services import gpu_queue, hls, storage, story_audio_store, story_partial
 
 
 from app.services.audio import (
@@ -53,17 +52,25 @@ def _notify_files_changed() -> None:
         _files_changed[1].set()
         _files_changed = None
 
-# Kaggle has 2 GPUs, so two chunks can be generated at once. The first GPU only makes the playing
-# story; the other makes the next story's prefetch first and helps the playing story otherwise.
-GPU_COUNT = 2
+# How many chunks Kaggle can make at once = its worker count (GPUs x WORKERS_PER_GPU there).
+# Slot 0 only makes the playing story; the others make the next story's prefetch first and
+# help the playing story otherwise. Set GPU_SLOTS in .env to match Kaggle.
+GPU_COUNT = max(1, int(os.getenv("GPU_SLOTS", "2")))
+
+# A new story is refused (503, the app plays System Voice) once this many other stories have a
+# chunk waiting for a GPU. 0 turns the limit off.
+MAX_WAITING_STORIES = int(os.getenv("MAX_WAITING_STORIES", "5"))
 
 # Order in which a free GPU picks jobs (lowest first).
 PRIO_FIRST = 0     # chunk 0 of a story the listener just started: they hear silence until it is ready
 PRIO_PREFETCH = 1  # first chunks of the next story, made while the current one plays
 PRIO_ACTIVE = 2    # remaining chunks of a playing story
 
+# Chunks made before a story starts playing (also its first chunks when resuming).
+START_CHUNKS = 2
+
 # Chunks of the next story made ahead, one at a time on the prefetch GPU. The app asks for them
-# once the playing story has 1 chunk buffered.
+# once the playing story has 2 more chunks made past the START_CHUNKS it started with.
 PREFETCH_CHUNKS = 2
 
 # While the listener plays, generate at most this many chunks past the one they are hearing, so a
@@ -103,6 +110,15 @@ _play_devices: dict[str, str] = {}
 _device_stories: dict[str, str] = {}
 # Removals of a story's local files once its device moved on, kept so they are not garbage-collected.
 _cleanup_tasks: set[asyncio.Task[Any]] = set()
+# Merge + upload of a story whose chunks are all made: kept so it finishes after a listener leaves.
+_finish_tasks: set[asyncio.Task[Any]] = set()
+
+
+def _finish_task_done(story_key: str, task: asyncio.Task[Any]) -> None:
+    _finish_tasks.discard(task)
+    if not task.cancelled() and task.exception() is not None:
+        # Seen by the worker too, unless the listener had left by then: then only here.
+        print(f"[stream] {story_key[:8]}: finishing failed: {task.exception()}", flush=True)
 # Stories one phone may have prefetched at once (its next and previous neighbours); the oldest is
 # dropped first. device_id -> story keys, oldest first.
 PREFETCH_STORIES_PER_DEVICE = 2
@@ -152,6 +168,14 @@ async def keep_stream_alive(story_key: str) -> None:
         _wake_limit_waiters(story_key)
     elif story_key in _stopped_streams:
         await _restart_stopped_stream(story_key)
+
+
+def note_playlist_reload(story_key: str) -> None:
+    """The native player reloads a growing playlist on its own, also while paused or in the
+    background, so a reload only counts as listening while the story plays. It never restarts a
+    stopped stream: the app's Play does that (POST /resume)."""
+    if _stream_running(story_key) and story_key not in _paused:
+        _wake_limit_waiters(story_key)
 
 
 def note_listening(story_key: str, chunk_index: int) -> None:
@@ -229,6 +253,36 @@ def story_stream_chunk_exists(story_key: str, chunk_index: int) -> bool:
     return path.exists() and path.stat().st_size > 0
 
 
+# Saved stories the bucket just confirmed: one tap asks in the route, in start_story_stream and in
+# /final, so the answer is kept for a while instead of 3 bucket checks and database queries per tap.
+# In memory: the backend runs one worker. A file deleted by hand is noticed once its entry expires.
+SAVED_STORY_TTL_S = 300.0
+_saved_stories: dict[str, tuple[str, float]] = {}
+
+
+def remember_saved_story(story_key: str, final_key: str) -> None:
+    now = time.monotonic()
+    # Expired entries go when a new one comes, so only recently played stories stay.
+    for key in [key for key, (_, until) in _saved_stories.items() if until <= now]:
+        del _saved_stories[key]
+    _saved_stories[story_key] = (final_key, now + SAVED_STORY_TTL_S)
+
+
+def saved_story_key(story_key: str) -> str | None:
+    """The bucket key of a saved story checked within SAVED_STORY_TTL_S, else None."""
+    entry = _saved_stories.get(story_key)
+    if entry is None:
+        return None
+    if entry[1] <= time.monotonic():
+        _saved_stories.pop(story_key, None)
+        return None
+    return entry[0]
+
+
+def forget_saved_story(story_key: str) -> None:
+    _saved_stories.pop(story_key, None)
+
+
 async def story_ready(story_key: str, check_bucket: bool = False) -> bool:
     """The whole story is made: its final.wav is on disk, or (once story_cleanup removed the local
     files) the database says it is ready in the bucket. Then nothing is generated again.
@@ -238,6 +292,8 @@ async def story_ready(story_key: str, check_bucket: bool = False) -> bool:
         return True
     if not storage.storage_configured():
         return False
+    if saved_story_key(story_key) is not None:
+        return True
     key = await story_audio_store.get_ready_key(story_key)
     if not storage.is_stored(key):
         return False
@@ -249,12 +305,17 @@ async def story_ready(story_key: str, check_bucket: bool = False) -> bool:
 async def bucket_has_story(story_key: str, key: str) -> bool:
     """False once the bucket lost the file (deleted by hand, say): the row is no longer ready, so
     the story is generated again. A bucket error counts as there, so an outage regenerates nothing."""
+    if saved_story_key(story_key) == key:
+        return True
     try:
         if await asyncio.to_thread(storage.exists, key):
+            remember_saved_story(story_key, key)
             return True
     except Exception as error:
+        # Not remembered: the next play asks the bucket again.
         print(f"[storage] {story_key[:8]}: bucket check failed, trusting the database: {error}", flush=True)
         return True
+    forget_saved_story(story_key)
     final_path = story_stream_final_path(story_key)
     if final_path.exists() and final_path.stat().st_size > 0:
         # Not cleaned up yet: the local copy still plays, the row stays as it is.
@@ -316,6 +377,15 @@ def _wav_seconds(data: bytes) -> float:
         return int.from_bytes(data[data_at + 4:data_at + 8], "little") / byte_rate
 
 
+WAV_HEADER_BYTES = 64 * 1024
+
+
+def _wav_file_seconds(path: Path) -> float:
+    # The duration is in the header: only the start of the file is read, not the whole story.
+    with open(path, "rb") as handle:
+        return _wav_seconds(handle.read(WAV_HEADER_BYTES))
+
+
 async def generate_story_chunk_audio(
     chunk_text: str, language: str, prompt_wav_path: str | Path, is_last: bool
 ) -> bytes:
@@ -362,18 +432,83 @@ class _ChunkJob:
     cancelled: bool = False
     # Devices that prefetched this chunk: a prefetch is dropped only once none of them needs it.
     prefetched_for: set[str | None] = field(default_factory=set)
+    # When it was queued at its current priority: the order inside that priority.
+    score: int = 0
+
+    @property
+    def id(self) -> str:
+        return gpu_queue.job_id(self.story_key, self.index)
 
 
 # One job per (story_key, chunk index): a chunk that is queued or generating is never queued twice,
-# every caller that needs it waits on the same future.
+# every caller that needs it waits on the same future. Futures can't leave this process, so this
+# stays here; the waiting line itself is `_queue` (Redis when it is up, see use_redis_queue).
 _jobs: dict[tuple[str, int], _ChunkJob] = {}
-# Waiting jobs as (priority, order, job), kept sorted; `_work` wakes the GPU loops when one is added.
-_pending: list[tuple[int, int, _ChunkJob]] = []
+_queue: gpu_queue.MemoryQueue | gpu_queue.RedisQueue = gpu_queue.MemoryQueue()
+# Wakes the GPU loops when a job is queued.
 _work: asyncio.Event | None = None
-# Tie-breaker: jobs of the same priority run first come first served.
-_job_order = itertools.count()
 # Strong references, so the GPU loops are not garbage-collected.
 _gpu_tasks: list[asyncio.Task[None]] = []
+# With the queue in Redis another server may add jobs: an idle GPU loop looks again this often.
+SHARED_QUEUE_POLL_S = 1.0
+
+
+def _job_data(job: _ChunkJob) -> dict[str, Any]:
+    # What a GPU needs to make the chunk, stored with it in Redis.
+    return {
+        "story_key": job.story_key,
+        "index": job.index,
+        "text": job.text,
+        "language": job.language,
+        "prompt_wav_path": job.prompt_wav_path,
+        "is_last": int(job.is_last),
+    }
+
+
+def _queue_failed(failed: gpu_queue.RedisQueue, error: Exception) -> None:
+    """Redis stopped answering: the waiting line moves to memory, so no chunk is lost or hangs."""
+    global _queue
+    if failed is not _queue:
+        # A queue no longer in use (replaced earlier): nothing waits on it.
+        return
+    print(f"[gpu] Redis queue failed ({error}): using the memory queue until restart", flush=True)
+    memory = gpu_queue.MemoryQueue()
+    for job in _jobs.values():
+        if not (job.started or job.cancelled or job.future.done()):
+            memory.push(job.id, job.priority, job.score)
+    _queue = memory
+    if _work is not None:
+        _work.set()
+
+
+async def use_redis_queue(client: Any, prefix: str = "gpu") -> None:
+    """Startup with Redis up: the waiting line is kept in Redis. Jobs left there by the last run
+    are removed first: the requests waiting on them ended with that process."""
+    global _queue
+    queue = gpu_queue.RedisQueue(client, prefix, on_fail=_queue_failed)
+    await queue.clear()
+    _queue = queue
+    print("🟢 GPU queue in Redis", flush=True)
+
+
+def gpu_queue_full(story_key: str, device_id: str | None = None) -> bool:
+    """Too many stories already wait on the GPU to start another one: the listener would sit in
+    silence for minutes, so the app plays System Voice instead. Counts stories, not chunks, with a
+    chunk waiting in the queue (not prefetches: they are only made when a GPU is free). The story
+    itself and this phone's current story (it is about to be stopped) are not counted, so a story
+    already being made always continues."""
+    if MAX_WAITING_STORIES <= 0:
+        return False
+    own = _device_stories.get(device_id) if device_id else None
+    waiting = {
+        job.story_key
+        for job in _jobs.values()
+        if not job.started
+        and not job.cancelled
+        and job.priority != PRIO_PREFETCH
+        and job.story_key not in (story_key, own)
+    }
+    return len(waiting) >= MAX_WAITING_STORIES
 
 
 def _ensure_gpu_workers() -> asyncio.Event:
@@ -387,21 +522,25 @@ def _ensure_gpu_workers() -> asyncio.Event:
 
 
 def _push_job(priority: int, job: _ChunkJob) -> None:
-    bisect.insort(_pending, (priority, next(_job_order), job), key=lambda entry: entry[:2])
+    job.priority = priority
+    job.score = gpu_queue.next_score()
+    _queue.push(job.id, priority, job.score, _job_data(job))
     _ensure_gpu_workers().set()
 
 
-def _take_job(allow_prefetch: bool) -> _ChunkJob | None:
+def _unqueue(job: _ChunkJob) -> None:
+    _queue.remove(job.id, job.priority)
+
+
+async def _take_job(allow_prefetch: bool) -> _ChunkJob | None:
     """Remove and return the most important waiting job this GPU may make, if any."""
-    # Stale entries: the job was pushed again at a higher priority, started, or its story cancelled.
-    _pending[:] = [
-        (priority, order, job) for priority, order, job in _pending
-        if not (job.started or job.cancelled or job.future.done() or priority != job.priority)
-    ]
-    for position, (_, _, job) in enumerate(_pending):
-        if allow_prefetch or job.priority != PRIO_PREFETCH:
-            del _pending[position]
-            return job
+    priorities = (PRIO_FIRST, PRIO_PREFETCH, PRIO_ACTIVE) if allow_prefetch else (PRIO_FIRST, PRIO_ACTIVE)
+    while (taken := await _queue.take(priorities)) is not None:
+        job = _jobs.get(gpu_queue.split_job_id(taken[0]))
+        # Stale: cancelled, started, or queued again at another priority since it was pushed.
+        if job is None or job.started or job.cancelled or job.future.done() or job.priority != taken[1]:
+            continue
+        return job
     return None
 
 
@@ -413,13 +552,20 @@ async def _gpu_loop(work: asyncio.Event, allow_prefetch: bool) -> None:
     # One loop per GPU: take the most important waiting job it may make, generate it, repeat. When
     # the next story's prefetch is done, the prefetch GPU goes back to the playing story's chunks.
     while True:
-        job = _take_job(allow_prefetch)
+        # Cleared before looking, so a job queued while `_take_job` waits on Redis is not missed.
+        work.clear()
+        job = await _take_job(allow_prefetch)
         if job is None:
-            # Nothing between the check and the wait yields, so a job added meanwhile is not missed.
-            work.clear()
-            await work.wait()
+            if _queue.shared:
+                try:
+                    await asyncio.wait_for(work.wait(), SHARED_QUEUE_POLL_S)
+                except TimeoutError:
+                    pass
+            else:
+                await work.wait()
             continue
         job.started = True
+        _queue.started(job.id)
         try:
             path = story_stream_chunk_path(job.story_key, job.index)
             if not story_stream_chunk_exists(job.story_key, job.index):
@@ -434,6 +580,7 @@ async def _gpu_loop(work: asyncio.Event, allow_prefetch: bool) -> None:
             job.future.set_exception(error)
         finally:
             _jobs.pop((job.story_key, job.index), None)
+            _queue.done(job.id)
 
 
 def _submit_chunk(
@@ -464,7 +611,7 @@ def _submit_chunk(
         _push_job(priority, job)
     elif priority < job.priority and not job.started:
         # A prefetched chunk became the story being played: queue it again ahead of the rest.
-        job.priority = priority
+        _unqueue(job)
         _push_job(priority, job)
     if priority == PRIO_PREFETCH:
         job.prefetched_for.add(device_id)
@@ -473,13 +620,14 @@ def _submit_chunk(
 
 def _drop_queued_jobs(story_key: str, include_first: bool = False) -> None:
     # Chunks already on a GPU keep running and are saved, so replaying the story is instant.
-    # Chunk 0 is kept unless nobody is listening: a play request may be waiting on it.
-    first = 0 if include_first else 1
+    # The first START_CHUNKS are kept unless nobody is listening: a play request may be waiting on them.
+    first = 0 if include_first else START_CHUNKS
     for key, job in list(_jobs.items()):
         if job.story_key == story_key and job.index >= first and not job.started:
             job.cancelled = True
             job.future.cancel()
             _jobs.pop(key, None)
+            _unqueue(job)
 
 
 def _release_prefetches(device_id: str | None, drop: Callable[[str], bool]) -> None:
@@ -499,6 +647,7 @@ def _release_prefetches(device_id: str | None, drop: Callable[[str], bool]) -> N
                 job.cancelled = True
                 job.future.cancel()
                 _jobs.pop(key, None)
+                _unqueue(job)
 
 
 def _drop_stale_prefetches(keep_story_key: str, device_id: str | None = None) -> None:
@@ -578,7 +727,7 @@ async def _restart_stopped_stream(story_key: str) -> None:
     print(f"[stream] {story_key[:8]}: listener back, continuing from chunk {listen_index}", flush=True)
     if args.device_id and args.voice_id:
         await story_audio_store.start_audio(
-            story_key, args.story_id, args.voice_id, args.language, args.device_id, len(args.chunks)
+            story_key, args.story_id, args.voice_id, args.language, len(args.chunks)
         )
 
 
@@ -646,12 +795,15 @@ async def _restore_partial(story_key: str) -> None:
 
 
 async def _finish_story(story_key: str, final_path: Path, chunk_count: int) -> None:
-    duration_ms = int(_wav_seconds(final_path.read_bytes()) * 1000)
+    # In a thread: file reads must not block the event loop that serves other listeners.
+    duration_ms = int(await asyncio.to_thread(_wav_file_seconds, final_path) * 1000)
     # Read before mark_ready clears it: a packed partial left over is no longer needed.
     partial = await story_audio_store.get_partial(story_key) if storage.storage_configured() else None
-    await story_audio_store.mark_ready(
-        story_key, await _upload_final(story_key, final_path), duration_ms, chunk_count
-    )
+    final_key = await _upload_final(story_key, final_path)
+    await story_audio_store.mark_ready(story_key, final_key, duration_ms, chunk_count)
+    if storage.is_stored(final_key):
+        # Just uploaded: the first play after it needs no bucket check.
+        remember_saved_story(story_key, final_key)
     if partial:
         await story_partial.delete_partial(story_key, partial[0])
 
@@ -680,25 +832,31 @@ async def _run_stream(story_key: str, args: _StreamArgs) -> None:
                 _submit_chunk(story_key, index, chunks, args.language, args.prompt_wav_path, PRIO_ACTIVE)
             )
 
-    merged = False
+    async def _merge_and_finish() -> None:
+        await asyncio.to_thread(_merge_chunk_wavs, story_stream_chunk_paths(story_key, len(chunks)), final_path)
+        # The app can play the local file already, while it is compressed and uploaded.
+        _notify_files_changed()
+        await _finish_story(story_key, final_path, len(chunks))
+
+    all_made = False
     try:
         await _restore_partial(story_key)
         # A failed chunk cancels the rest of the group.
         async with asyncio.TaskGroup() as group:
             for index in range(1, len(chunks)):
                 group.create_task(_generate_chunk(index))
-        await asyncio.to_thread(_merge_chunk_wavs, story_stream_chunk_paths(story_key, len(chunks)), final_path)
-        merged = True
-        # The app can play the local file already, while it is compressed and uploaded.
-        _notify_files_changed()
-        # shield: a listener leaving during the upload must not stop it or mark the story partial.
-        await asyncio.shield(_finish_story(story_key, final_path, len(chunks)))
+        all_made = True
+        # shield: every chunk is made, so a listener leaving now (during the merge, compress or
+        # upload) must not stop it or mark the story partial: it always ends ready, in the bucket.
+        finish = asyncio.create_task(_merge_and_finish())
+        _finish_tasks.add(finish)
+        finish.add_done_callback(lambda task: _finish_task_done(story_key, task))
+        await asyncio.shield(finish)
     except asyncio.CancelledError:
-        # The listener left: record which chunks are on disk so playing again resumes. Once merged,
-        # the shielded finish marks the story ready instead.
-        if not merged:
-            saved = [path.name for path in story_stream_chunk_paths(story_key, len(chunks)) if path.exists()]
-            await asyncio.shield(story_audio_store.mark_partial(story_key, saved))
+        # The listener left: record which chunks are on disk so playing again resumes. Once every
+        # chunk is made, the shielded merge and finish mark the story ready instead.
+        if not all_made:
+            await asyncio.shield(story_audio_store.mark_partial(story_key))
         raise
     except Exception as error:
         if isinstance(error, ExceptionGroup):
@@ -758,7 +916,7 @@ async def start_story_stream(
 
     # One row per story audio; the audio itself stays on disk.
     if device_id and voice_id:
-        await story_audio_store.start_audio(story_key, story_id, voice_id, language, device_id, len(chunks))
+        await story_audio_store.start_audio(story_key, story_id, voice_id, language, len(chunks))
 
     stream_dir = story_stream_dir(story_key)
     stream_dir.mkdir(parents=True, exist_ok=True)
@@ -799,14 +957,20 @@ async def start_story_stream(
         _listen_index[story_key] = start_chunk
         _set_ahead_limit(story_key)
 
-    # Instant if the chunk was prefetched (or already made); if the prefetch is still queued or
-    # generating, this waits on that same job (moved ahead of everything else) instead of making it again.
-    first = _submit_chunk(story_key, start_chunk, chunks, language, prompt_wav_path, PRIO_FIRST)
+    # Playback starts once the first 2 chunks are made (one per GPU, at the same time), so there is
+    # no pause after the short first chunk. Instant if they were prefetched (or already made); if a
+    # prefetch is still queued or generating, this waits on that same job (moved ahead of everything
+    # else) instead of making it again.
+    firsts = [
+        _submit_chunk(story_key, index, chunks, language, prompt_wav_path, PRIO_FIRST)
+        for index in range(start_chunk, min(start_chunk + START_CHUNKS, len(chunks)))
+    ]
     try:
-        await asyncio.shield(first)
+        for first in firsts:
+            await asyncio.shield(first)
     except asyncio.CancelledError:
-        # Chunk 0 was dropped because every listener left: answer instead of failing the request.
-        if first.cancelled():
+        # A first chunk was dropped because every listener left: answer instead of failing the request.
+        if any(first.cancelled() for first in firsts):
             return {"cancelled": True, "key": story_key, "chunks": []}
         raise
 

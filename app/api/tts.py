@@ -11,10 +11,13 @@ from app.services.audio import find_tts_path, media_type_for
 from app.services.chatterbox_client import colab_configured
 from app.services.gpu_status import gpu_status
 from app.services.story_stream import (
+    MAX_WAITING_STORIES,
     cancel_story_play,
+    gpu_queue_full,
     cancel_story_stream,
     keep_stream_alive,
     note_listening,
+    note_playlist_reload,
     pause_story_stream,
     prefetch_story_start,
     resume_story_stream,
@@ -26,6 +29,7 @@ from app.services.story_stream import (
     story_stream_error,
     story_stream_final_path,
     bucket_has_story,
+    saved_story_key,
     story_busy,
     story_ready,
     story_stream_stopped,
@@ -69,26 +73,6 @@ async def create_tts(
     text = body.text.strip()
     if not text:
         raise HTTPException(400, "Text is required")
-    # #region agent log
-    try:
-        import json
-        import time
-        with open(r"c:\Suno_Project\debug-98a9d4.log", "a", encoding="utf-8") as handle:
-            handle.write(json.dumps({
-                "sessionId": "98a9d4",
-                "hypothesisId": "E",
-                "location": "api/tts.py:create_tts",
-                "message": "tts request",
-                "data": {
-                    "voiceId": body.voice_id or "",
-                    "language": body.language,
-                    "textLen": len(text),
-                },
-                "timestamp": int(time.time() * 1000),
-            }) + "\n")
-    except Exception:
-        pass
-    # #endregion
     try:
         tts_id, path, duration, cloned = await synthesize(text, body.language, body.voice_id, user.id)
     except TtsUnavailable as error:
@@ -124,6 +108,10 @@ async def create_story_stream(
     story_key = story_cache_key(text, prompt[0], body.language, body.voice_version)
     if colab_configured() and not gpu_status().get("loaded") and not await story_ready(story_key, check_bucket=True):
         raise HTTPException(503, "Cloned voice offline. Playing in System Voice.")
+    # Too many stories already wait on the GPU: answer at once instead of minutes of silence.
+    if gpu_queue_full(story_key, device_id) and not await story_ready(story_key, check_bucket=True):
+        print(f"[play] {story_key[:8]}: GPU queue full ({MAX_WAITING_STORIES} stories waiting), refused", flush=True)
+        raise HTTPException(503, "Cloned voice is busy right now")
 
     output = await start_story_stream(
         story_text=text,
@@ -149,6 +137,7 @@ async def create_story_stream(
         }
 
     if output.get("cached"):
+        print(f"[play] {story_key[:8]}: saved story, player gets the whole file (/final)", flush=True)
         return {
             "streaming": True,
             "cached": True,
@@ -164,6 +153,7 @@ async def create_story_stream(
             "chunk_count": 0,
         }
 
+    print(f"[play] {story_key[:8]}: new or unfinished story, live HLS stream from this server", flush=True)
     return {
         "streaming": True,
         "cached": False,
@@ -286,14 +276,18 @@ async def get_story_stream_chunk(story_key: str, chunk_index: int):
 
 
 @router.get("/stream/{story_key}/final")
-async def get_story_stream_final(story_key: str):
+async def get_story_stream_final(story_key: str, purpose: str | None = None):
     # Uploaded: send the player to a fresh signed link. The app keeps this backend URL, so a
     # saved story never holds a link that expires.
-    final_key = await get_final_key(story_key)
+    # `purpose=cache`: the app saving the story on the phone, not the player.
+    who = "phone cache download" if purpose == "cache" else "player"
+    # Checked moments ago by POST /stream: no database query or bucket check again.
+    final_key = saved_story_key(story_key) or await get_final_key(story_key)
     # A signed link to a file the bucket lost would only fail in the player: the local file plays, if any.
     if storage.is_stored(final_key) and storage.storage_configured() and await bucket_has_story(story_key, final_key):
         try:
             url = await asyncio.to_thread(storage.signed_url, final_key)
+            print(f"[play] {story_key[:8]}: {who} -> B2 (signed link to {final_key})", flush=True)
             return RedirectResponse(url, status_code=302)
         except Exception as error:
             print(f"[storage] {story_key[:8]}: signed link failed, serving local: {error}", flush=True)
@@ -303,6 +297,7 @@ async def get_story_stream_final(story_key: str):
         if error:
             raise HTTPException(500, f"Story stream failed: {error}")
         raise HTTPException(404, "Story audio missing. Play it again.")
+    print(f"[play] {story_key[:8]}: {who} -> server disk ({path.name}, not in B2)", flush=True)
     return FileResponse(path, media_type=media_type_for(path), filename=path.name)
 
 
@@ -320,8 +315,8 @@ async def get_story_playlist(story_key: str):
     if not folder.is_dir():
         # Cleaned up (saved in the bucket) or never started: the app plays /final or starts again.
         raise HTTPException(404, "Story stream not found")
-    # The player reloads this while the story plays: it counts as listening.
-    await keep_stream_alive(story_key)
+    # The player reloads this every few seconds, paused too: only a playing story counts as listening.
+    note_playlist_reload(story_key)
     playlist = hls.build_playlist(folder, await _story_ended(story_key))
     return Response(playlist, media_type=hls.PLAYLIST_TYPE, headers={"Cache-Control": "no-cache"})
 

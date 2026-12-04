@@ -39,5 +39,6 @@ class Story(Base):
     created_at: Mapped[DateTime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
-        nullable=False
+        nullable=False,
+        index=True,  # GET /api/stories sorts by it
     )

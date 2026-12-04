@@ -1,11 +1,11 @@
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database.db import get_db
 from app.models.story import Story
-from app.schemas.story import StoryCreate, StoryResponse
+from app.schemas.story import StoryCreate, StoryListItem, StoryResponse
 
 router = APIRouter(prefix="/stories", tags=["Stories"])
 
@@ -39,15 +39,34 @@ async def create_story(
         )
 
 
-# Get all stories
-@router.get("/", response_model=list[StoryResponse])
+# List stories, newest first, one page at a time (no text: see get_story)
+@router.get("/", response_model=list[StoryListItem])
 async def list_stories(
+    limit: int = Query(default=5, ge=1, le=5),
+    offset: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_db),
 ):
-    result = await db.execute(
-        select(Story).order_by(Story.created_at.desc())
-    )
-    return result.scalars().all()
+    try:
+        result = await db.execute(
+            select(
+                Story.id,
+                Story.title,
+                Story.age,
+                Story.language,
+                Story.story_type,
+                Story.created_at,
+            )
+            # id breaks ties, so a page never repeats or skips a story with the same created_at.
+            .order_by(Story.created_at.desc(), Story.id.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+    except Exception:
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to load the stories.",
+        )
+    return result.mappings().all()
 
 
 # Get one story by ID

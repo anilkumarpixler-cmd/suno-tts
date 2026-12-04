@@ -14,7 +14,7 @@ from app.database.db import get_db
 from app.models.user import User
 from app.models.voice import Voice
 from app.schemas.voice import VoiceJson, VoicePatch, VoiceResponse
-from app.services import storage, voice_files, voice_store
+from app.services import storage, voice_files, voice_links, voice_store
 from app.services.audio import delete_file, media_type_for, save_bytes, save_recording
 from app.services.voice_prep import prepare_voice
 
@@ -38,7 +38,7 @@ def _parse_languages(raw: str | list[str]) -> list[str]:
 
 def _out(request: Request, voice: Voice) -> VoiceResponse:
     base = str(request.base_url).rstrip("/")
-    audio_url = f"{base}/v1/voices/{voice.id}/audio"
+    audio_url = f"{base}/v1/voices/{voice.id}/audio?{voice_links.signed_query(voice.id)}"
     return VoiceResponse(
         id=voice.id,
         name=voice.name,
@@ -137,9 +137,17 @@ async def create_voice_json(
     return await _persist(request, background, db, user, name, _parse_languages(body.languages), path)
 
 
-# No login header: the app's audio player loads this URL directly. The voice id is random.
+# No login header (the app's audio player loads this URL directly), so the link must carry
+# a valid signature. Only the owner gets one, from the logged-in voice list.
 @router.get("/{voice_id}/audio")
-async def get_voice_audio(voice_id: str, db: AsyncSession = Depends(get_db)):
+async def get_voice_audio(
+    voice_id: str,
+    exp: int | None = None,
+    sig: str | None = None,
+    db: AsyncSession = Depends(get_db),
+):
+    if not voice_links.is_valid(voice_id, exp, sig):
+        raise HTTPException(403, "Link is missing or expired")
     try:
         voice = await voice_store.get_voice(db, voice_id)
     except SQLAlchemyError as error:

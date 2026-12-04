@@ -76,6 +76,54 @@ def test_story_ready_from_database_without_local_file(tmp_path, monkeypatch) -> 
     assert asyncio.run(story_stream.story_ready("unknown")) is False
 
 
+def test_saved_story_checked_once_per_tap(tmp_path, monkeypatch) -> None:
+    # One tap asks in the route, in start_story_stream and in /final: one database query and one
+    # bucket check, not three of each.
+    monkeypatch.setattr(story_stream, "TTS_DIR", tmp_path)
+    monkeypatch.setattr(story_stream.storage, "storage_configured", lambda: True)
+    calls = {"db": 0, "bucket": 0}
+
+    async def ready_key(story_key):
+        calls["db"] += 1
+        return "stories/saved.m4a"
+
+    def exists(key):
+        calls["bucket"] += 1
+        return True
+
+    monkeypatch.setattr(story_stream.story_audio_store, "get_ready_key", ready_key)
+    monkeypatch.setattr(story_stream.storage, "exists", exists)
+
+    async def one_tap():
+        assert await story_stream.story_ready("saved", check_bucket=True)
+        assert await story_stream.story_ready("saved", check_bucket=True)
+        key = story_stream.saved_story_key("saved")
+        assert key == "stories/saved.m4a"
+        assert await story_stream.bucket_has_story("saved", key)
+
+    asyncio.run(one_tap())
+    assert calls == {"db": 1, "bucket": 1}
+
+    # Expired: asked again.
+    monkeypatch.setattr(story_stream, "SAVED_STORY_TTL_S", 0.0)
+    story_stream.remember_saved_story("saved", "stories/saved.m4a")
+    assert story_stream.saved_story_key("saved") is None
+
+
+def test_saved_story_forgotten_when_bucket_lost_it(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(story_stream, "TTS_DIR", tmp_path)
+    monkeypatch.setattr(story_stream.storage, "exists", lambda key: False)
+
+    async def missing(story_key):
+        return None
+
+    monkeypatch.setattr(story_stream.story_audio_store, "mark_missing", missing)
+    story_stream.remember_saved_story("lost", "stories/lost.m4a")
+    # A different key than the one remembered: the bucket is asked, and says it is gone.
+    assert asyncio.run(story_stream.bucket_has_story("lost", "stories/other.m4a")) is False
+    assert story_stream.saved_story_key("lost") is None
+
+
 def test_cleanup_removes_only_stored_and_idle_stories(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(story_cleanup, "TTS_DIR", tmp_path)
     monkeypatch.setattr(story_cleanup.storage, "storage_configured", lambda: True)
@@ -195,6 +243,7 @@ def _fake_bucket_and_rows(tmp_path, monkeypatch) -> tuple[dict, dict]:
     monkeypatch.setattr(story_partial.storage, "upload_file", upload_file)
     monkeypatch.setattr(story_partial.storage, "download_file", download_file)
     monkeypatch.setattr(story_partial.storage, "delete_file", lambda key: bucket.pop(key, None))
+    monkeypatch.setattr(story_partial.storage, "exists", lambda key: key in bucket)
     monkeypatch.setattr(story_partial.story_audio_store, "set_partial", set_partial)
     monkeypatch.setattr(story_partial.story_audio_store, "get_partial", get_partial)
     monkeypatch.setattr(story_partial.story_audio_store, "clear_partial", clear_partial)
@@ -286,3 +335,20 @@ def test_missing_bucket_partial_clears_the_row(tmp_path, monkeypatch) -> None:
     assert asyncio.run(story_partial.restore_partial("gone", folder)) == 0
     assert not rows
     assert not (folder / "chunk_0.wav").exists()
+
+
+def test_failed_download_keeps_the_bucket_partial(tmp_path, monkeypatch) -> None:
+    bucket, rows = _fake_bucket_and_rows(tmp_path, monkeypatch)
+    key = "tmp/flaky/partial.flac"
+    bucket[key] = tmp_path / "unused.flac"
+    rows["flaky"] = (key, [24000])
+
+    def network_error(key, path):
+        raise ConnectionError("network down")
+
+    monkeypatch.setattr(story_partial.storage, "download_file", network_error)
+    folder = tmp_path / "flaky"
+    assert asyncio.run(story_partial.restore_partial("flaky", folder)) == 0
+    # Nothing deleted: the next play tries the restore again.
+    assert key in bucket
+    assert rows["flaky"] == (key, [24000])

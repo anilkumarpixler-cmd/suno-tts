@@ -19,21 +19,30 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import threading
 import wave
+from collections import OrderedDict
+from dataclasses import dataclass
 from pathlib import Path
 
 from app.services.audio import _ffmpeg_bin
 
 # Fixed for a growing playlist. MAX_WORDS = 50 in story_chunker gives chunks of ~20–25 s.
-HLS_TARGET_S = 5
+HLS_TARGET_S = 15
 # "-strict experimental": some ffmpeg builds only write FLAC into MP4 with it.
 HLS_SEGMENT_CODEC = ["-c:a", "flac", "-strict", "experimental"]
+# One chunk takes well under a second: past this, ffmpeg is stuck and is killed.
+HLS_FFMPEG_TIMEOUT_S = 60
 INIT_NAME = "init.mp4"
 PLAYLIST_TYPE = "application/vnd.apple.mpegurl"
 SEGMENT_TYPE = "audio/mp4"
 
 # (folder, index) -> lock, so two requests never encode the same segment at once.
 _locks: dict[tuple[str, int], asyncio.Lock] = {}
+# (story folder, chunk index) already reported as longer than HLS_TARGET_S.
+_long_chunks_logged: set[tuple[str, int]] = set()
+# (story folder, chunk index) already reported as unreadable.
+_bad_chunks_logged: set[tuple[str, int]] = set()
 
 
 def chunk_path(folder: Path, index: int) -> Path:
@@ -52,28 +61,84 @@ def _exists(path: Path) -> bool:
     return path.exists() and path.stat().st_size > 0
 
 
-def made_count(folder: Path) -> int:
-    """Chunks made from 0 on without a gap: only these can be played in order."""
-    count = 0
-    while _exists(chunk_path(folder, count)):
-        count += 1
-    return count
-
-
 def _chunk_frames(folder: Path, index: int) -> tuple[int, int]:
     """(frames, sample rate) from the chunk's WAV header."""
     with wave.open(str(chunk_path(folder, index)), "rb") as src:
         return src.getnframes(), src.getframerate()
 
 
+def _signature(path: Path) -> tuple[int, int] | None:
+    """(mtime, size) of a made chunk, None if it is missing or empty."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size) if stat.st_size > 0 else None
+
+
+@dataclass
+class _Lengths:
+    frames: list[int]
+    rate: int
+    # Signatures of chunk 0 and of the last measured chunk: if either changed, the folder was
+    # removed and made again (cleanup, then a restore), so everything is measured again.
+    first: tuple[int, int]
+    last: tuple[int, int]
+
+
+# Story folder -> lengths of its made chunks. The player reloads the playlist every few seconds:
+# without this, every reload opened the WAV header of every chunk. Chunks are written once
+# (atomically) and never changed, so a measured chunk is never measured again. Oldest dropped first.
+LENGTHS_KEPT = 2000
+_lengths: OrderedDict[str, _Lengths] = OrderedDict()
+# Encodes run in threads and read these too.
+_lengths_lock = threading.Lock()
+
+
 def made_frames(folder: Path) -> tuple[list[int], int]:
     """Frames of every made chunk (no gap) and the sample rate (24000 if nothing is made yet)."""
+    key = os.fspath(folder)
+    with _lengths_lock:
+        cached = _lengths.get(key)
     frames: list[int] = []
     rate = 24000
-    for index in range(made_count(folder)):
-        count, rate = _chunk_frames(folder, index)
+    first = last = None
+    if cached is not None:
+        first = _signature(chunk_path(folder, 0))
+        last = _signature(chunk_path(folder, len(cached.frames) - 1))
+        if first == cached.first and last == cached.last:
+            frames, rate = list(cached.frames), cached.rate
+        else:
+            first = last = None
+    # Only chunks made since the last call are opened.
+    while (signature := _signature(chunk_path(folder, len(frames)))) is not None:
+        try:
+            count, chunk_rate = _chunk_frames(folder, len(frames))
+        except (wave.Error, EOFError, OSError) as error:
+            # Can't be played: the made part ends before it (not cached, so it is read again).
+            if (folder.name, len(frames)) not in _bad_chunks_logged:
+                _bad_chunks_logged.add((folder.name, len(frames)))
+                print(f"[hls] {folder.name[:8]}: chunk {len(frames)} unreadable: {error!r}", flush=True)
+            break
+        rate = chunk_rate
+        if not frames:
+            first = signature
         frames.append(count)
+        last = signature
+    with _lengths_lock:
+        if frames and first is not None and last is not None:
+            _lengths[key] = _Lengths(list(frames), rate, first, last)
+            _lengths.move_to_end(key)
+            while len(_lengths) > LENGTHS_KEPT:
+                _lengths.popitem(last=False)
+        else:
+            _lengths.pop(key, None)
     return frames, rate
+
+
+def made_count(folder: Path) -> int:
+    """Chunks made from 0 on without a gap: only these can be played in order."""
+    return len(made_frames(folder)[0])
 
 
 def chunk_at(folder: Path, position_ms: int) -> tuple[int, int] | None:
@@ -108,7 +173,9 @@ def build_playlist(folder: Path, ended: bool) -> str:
     ]
     for index, count in enumerate(frames):
         seconds = count / rate
-        if seconds > HLS_TARGET_S:
+        # Once per chunk: the playlist is rebuilt on every reload.
+        if seconds > HLS_TARGET_S and (folder.name, index) not in _long_chunks_logged:
+            _long_chunks_logged.add((folder.name, index))
             print(f"[hls] {folder.name[:8]}: chunk {index} is {seconds:.1f}s, over {HLS_TARGET_S}s", flush=True)
         lines += [f"#EXTINF:{seconds:.3f},", f"seg/{index}.m4s"]
     if ended:
@@ -175,12 +242,13 @@ def _write_atomic(path: Path, data: bytes) -> None:
 
 def encode_segment(folder: Path, index: int) -> Path:
     """Writes seg_N.m4s (and init.mp4 if missing) from chunk_N.wav. Blocks: run it in a thread."""
-    if index >= made_count(folder):
+    frames, _ = made_frames(folder)
+    if index >= len(frames):
         raise FileNotFoundError(f"chunk {index} or an earlier one is not made yet")
     ffmpeg = _ffmpeg_bin()
     if not ffmpeg:
         raise RuntimeError("ffmpeg missing")
-    start = sum(_chunk_frames(folder, earlier)[0] for earlier in range(index))
+    start = sum(frames[:index])
     work = Path(tempfile.mkdtemp(dir=folder, prefix=f".hls_{index}_"))
     try:
         # Relative names in its own folder: the HLS muxer wants a %d pattern for segment names.
@@ -195,6 +263,7 @@ def encode_segment(folder: Path, index: int) -> Path:
             cwd=work,
             check=True,
             capture_output=True,
+            timeout=HLS_FFMPEG_TIMEOUT_S,
         )
         segment = place_segment((work / f"seg_{index}.m4s").read_bytes(), index, start)
         if not _exists(init_path(folder)):
@@ -233,6 +302,8 @@ async def ensure_segment(folder: Path, index: int) -> Path:
                 return path
             try:
                 return await asyncio.to_thread(encode_segment, folder, index)
+            except subprocess.TimeoutExpired as error:
+                raise RuntimeError(f"ffmpeg took too long on segment {index}") from error
             except subprocess.CalledProcessError as error:
                 detail = (error.stderr or b"").decode("utf-8", "replace").strip()[-300:]
                 raise RuntimeError(f"ffmpeg could not make segment {index}: {detail}") from error

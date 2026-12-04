@@ -124,6 +124,7 @@ def _routes(tmp_path, monkeypatch, ready: bool = False) -> Path:
 
     monkeypatch.setattr(tts_api, "story_ready", is_ready)
     monkeypatch.setattr(tts_api, "keep_stream_alive", alive)
+    monkeypatch.setattr(tts_api, "note_playlist_reload", lambda key: None)
     monkeypatch.setattr(tts_api, "note_listening", lambda key, index: None)
     monkeypatch.setattr(tts_api, "story_busy", lambda key: True)
     return folder
@@ -173,3 +174,30 @@ def test_status_route(tmp_path, monkeypatch) -> None:
     assert status["status"] == "generating"
     assert status["made_chunks"] == 2
     assert status["made_ms"] == (FRAMES[0] + FRAMES[1]) * 1000 // RATE
+
+
+def test_lengths_measured_once_and_new_chunks_found(tmp_path, monkeypatch) -> None:
+    folder = _story(tmp_path / "s", indexes=[0, 1])
+    opened: list[int] = []
+    real = hls._chunk_frames
+    monkeypatch.setattr(hls, "_chunk_frames", lambda f, i: opened.append(i) or real(f, i))
+    assert hls.made_frames(folder)[0] == FRAMES[:2]
+    assert hls.made_frames(folder)[0] == FRAMES[:2]
+    assert opened == [0, 1]  # the second call opened no file
+    _write_chunk(folder, 2, FRAMES[2])
+    assert hls.made_count(folder) == 3
+    assert opened == [0, 1, 2]  # only the new chunk
+
+
+def test_lengths_measured_again_when_folder_is_made_again(tmp_path) -> None:
+    import shutil
+
+    folder = _story(tmp_path / "s")
+    assert hls.made_ms(folder) == sum(FRAMES) * 1000 // RATE
+    # Cleanup removed it and a restore wrote other chunks, with no playlist request in between.
+    shutil.rmtree(folder)
+    folder.mkdir()
+    _write_chunk(folder, 0, RATE)
+    assert hls.made_frames(folder)[0] == [RATE]
+    shutil.rmtree(folder)
+    assert hls.made_frames(folder)[0] == []

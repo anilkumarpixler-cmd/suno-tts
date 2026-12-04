@@ -19,7 +19,7 @@ async def _run(story_key: str, statement) -> None:
 
 
 async def start_audio(
-    story_key: str, story_id: int | None, voice_id: str, language: str, device_id: str, chunk_count: int
+    story_key: str, story_id: int | None, voice_id: str, language: str, chunk_count: int
 ) -> None:
     # NULL when the story is not in the table (deleted, or a mock story), so the insert never fails.
     known_story_id = select(Story.id).where(Story.id == story_id).scalar_subquery()
@@ -28,7 +28,6 @@ async def start_audio(
         story_id=known_story_id,
         voice_id=voice_id,
         language=language,
-        device_id=device_id,
         status="generating",
         chunk_count=chunk_count,
     )
@@ -51,14 +50,15 @@ def _update(story_key: str, **values):
     return update(StoryAudio).where(StoryAudio.story_key == story_key).values(**values)
 
 
-async def mark_partial(story_key: str, chunks: list[str]) -> None:
-    await _run(story_key, _update(story_key, status="partial", chunks_done=len(chunks), chunks=chunks))
+async def mark_partial(story_key: str) -> None:
+    # The chunks made stay on disk (or packed in the bucket): a replay continues from them.
+    await _run(story_key, _update(story_key, status="partial"))
 
 
 async def mark_ready(story_key: str, final_key: str, duration_ms: int, chunk_count: int) -> None:
     await _run(story_key, _update(
         story_key, status="ready", final_key=final_key, duration_ms=duration_ms,
-        chunks_done=chunk_count, chunks=None, partial_key=None, partial_samples=None,
+        partial_key=None, partial_samples=None,
     ))
 
 

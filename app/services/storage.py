@@ -1,6 +1,7 @@
 """Finished stories and voice recordings in the S3-compatible bucket from .env. Calls block: run
 them in a thread."""
 
+from datetime import datetime
 from pathlib import Path
 
 import boto3
@@ -22,6 +23,8 @@ VOICE_PREFIX = "voices/"
 # tmp/<story key>/partial.flac: chunks of a story left halfway (app/services/story_partial.py).
 # A bucket lifecycle rule deletes them after 7 days.
 PARTIAL_PREFIX = "tmp/"
+# avatars/<user id>/<random>.jpg: profile pictures (app/services/avatar.py).
+AVATAR_PREFIX = "avatars/"
 SIGNED_URL_SECONDS = 3600
 
 _client = None
@@ -63,12 +66,18 @@ def is_stored(key: str | None) -> bool:
 CONTENT_TYPES = {
     ".wav": "audio/wav", ".m4a": "audio/mp4", ".mp4": "audio/mp4", ".flac": "audio/flac",
     ".mp3": "audio/mpeg", ".aac": "audio/aac",
+    ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp",
 }
 
 
 def upload_file(path: Path, key: str) -> None:
     content_type = CONTENT_TYPES.get(path.suffix, "application/octet-stream")
     _s3().upload_file(str(path), STORAGE_BUCKET, key, ExtraArgs={"ContentType": content_type})
+
+
+def upload_bytes(data: bytes, key: str, content_type: str) -> None:
+    # For small files already in memory (profile pictures), so no temp file is needed.
+    _s3().put_object(Bucket=STORAGE_BUCKET, Key=key, Body=data, ContentType=content_type)
 
 
 def exists(key: str) -> bool:
@@ -102,6 +111,15 @@ def download_file(key: str, path: Path) -> None:
         tmp.replace(path)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def list_files(prefix: str) -> list[tuple[str, datetime]]:
+    """(key, last modified) of every file under `prefix`."""
+    files = []
+    for page in _s3().get_paginator("list_objects_v2").paginate(Bucket=STORAGE_BUCKET, Prefix=prefix):
+        for item in page.get("Contents", []):
+            files.append((item["Key"], item["LastModified"]))
+    return files
 
 
 def delete_prefix(prefix: str) -> int:

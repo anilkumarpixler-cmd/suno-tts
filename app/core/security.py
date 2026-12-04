@@ -59,7 +59,7 @@ def create_access_token(data:dict ,expires_delta:timedelta | None = None) -> str
 def create_refresh_token(data:dict ,expires_at:datetime | None = None) -> str:
     """`data` carries `sub` and the `jti` saved in refresh_tokens (so it can be cancelled)."""
     to_encode = data.copy()
-    expire = expires_at or datetime.now(timezone.utc) + timedelta(minutes=REFRESH_TOKEN_EXPIRE_DAYS)
+    expire = expires_at or datetime.now(timezone.utc) + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
     to_encode.update({"exp":expire, "type":REFRESH_TOKEN_TYPE})
     encoded_jwt = jwt.encode(to_encode ,JWT_SECRET_KEY ,algorithm=JWT_ALGORITHM)
     return encoded_jwt
