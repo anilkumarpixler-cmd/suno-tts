@@ -1,30 +1,39 @@
 import audioop
 from array import array
 from io import BytesIO
+import logging
+import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
+import tempfile
 import wave
 
 from fastapi import UploadFile
 from mutagen.mp3 import MP3
 from mutagen.wave import WAVE
 
-from app.store import RECORDINGS_DIR, TTS_DIR, ensure_dirs
+from app.store import RECORDINGS_DIR, ROOT, TTS_DIR, ensure_dirs
+
+logger = logging.getLogger("uvicorn.error")
 
 # Bump when prompt/chunk processing changes so cached story audio is regenerated.
-AUDIO_PIPELINE_VERSION = "4"
+AUDIO_PIPELINE_VERSION = "5"
 
-# Chatterbox clones the prompt's room noise along with the voice. Removing rumble, the
-# ~100 Hz mains hum and steady hiss (and trimming the ends) cut the noisy lead-in at the
-# start of each generated chunk from 90-200 ms to ~20 ms in A/B tests on Colab.
-PROMPT_FILTER = (   
+# Chatterbox clones the prompt's room noise along with the voice. Removing rumble and the
+# ~100 Hz mains hum (and trimming the ends) cut the noisy lead-in at the start of each
+# generated chunk from 90-200 ms to ~20 ms in A/B tests on Colab. No afftdn: RNNoise already
+# cleaned the recording on arrival, and afftdn on top of it dropped the speech ~40 dB, so the
+# -45 dB trims left an empty prompt and the GPU enroll failed.
+PROMPT_FILTER = (
     "highpass=f=70,"
     "bandreject=f=100:width_type=h:w=12,"
-    "afftdn=nr=12:nf=-45,"
     "silenceremove=start_periods=1:start_threshold=-45dB,areverse,"
     "silenceremove=start_periods=1:start_threshold=-45dB,areverse"
 )
+# A shorter cleaned prompt means the filter cut the speech: the recording is used instead.
+MIN_PROMPT_SECONDS = 3.0
 
 # The longest any ffmpeg run may take. Past it, ffmpeg is killed and the call fails like any
 # other ffmpeg error, so one broken file never holds a story (or a thread) forever.
@@ -86,6 +95,30 @@ def find_tts_path(tts_id: str) -> Path | None:
         if path.exists() and path.stat().st_size > 0:
             return path
     return None
+
+
+def story_path(cid: str) -> Path | None:
+    """A finished story's WAV (stories saved as MP3 before the switch don't count)."""
+    ensure_dirs()
+    path = TTS_DIR / f"{cid}.wav"
+    if path.exists() and path.stat().st_size > 0:
+        return path
+    return None
+
+
+def wav_fmt_chunk(sample_rate: int) -> bytes:
+    """`fmt ` chunk of mono 16-bit PCM."""
+    return struct.pack("<4sIHHIIHH", b"fmt ", 16, 1, 1, sample_rate, sample_rate * 2, 2, 16)
+
+
+def wav_file(pcm: bytes, sample_rate: int) -> bytes:
+    """Mono 16-bit PCM as a WAV file with exact sizes (so its duration is exact)."""
+    return (
+        struct.pack("<4sI4s", b"RIFF", 36 + len(pcm), b"WAVE")
+        + wav_fmt_chunk(sample_rate)
+        + struct.pack("<4sI", b"data", len(pcm))
+        + pcm
+    )
 
 
 def find_cloned_tts_path(tts_id: str) -> Path | None:
@@ -258,6 +291,14 @@ def compress_story_wav(wav: Path) -> Path:
     )
 
 
+def _long_enough(path: Path) -> bool:
+    # A header-only wav (0 samples) still has a size, so its length is checked.
+    try:
+        return float(WAVE(path).info.length) >= MIN_PROMPT_SECONDS
+    except Exception:
+        return False
+
+
 def prepare_prompt_wav(source: Path) -> Path:
     """Cleaned 24 kHz mono WAV of a voice recording (any format ffmpeg reads) for cloning
     (`<name>.prompt.wav`), rebuilt when the recording changes. Falls back to the original file if
@@ -279,9 +320,10 @@ def prepare_prompt_wav(source: Path) -> Path:
             capture_output=True,
             timeout=FFMPEG_TIMEOUT_S,
         )
-        if tmp.exists() and tmp.stat().st_size > 0:
+        if tmp.exists() and _long_enough(tmp):
             tmp.replace(dest)
             return dest
+        print(f"[audio] cleaned prompt too short, using original: {source.name}", flush=True)
     except Exception as error:
         print(f"[audio] prompt cleanup failed, using original: {error}", flush=True)
     tmp.unlink(missing_ok=True)

@@ -18,7 +18,10 @@ def _load_dotenv() -> None:
 
 _load_dotenv()
 
-COLAB_TTS_URL = os.environ.get("COLAB_TTS_URL", "").strip().rstrip("/")
+COLAB_TTS_URL = (
+    os.environ.get("COLAB_TTS_URL", "").strip().rstrip("/")
+    or os.environ.get("GPU_URL", "").strip().rstrip("/")
+)
 COLAB_TTS_SECRET = os.environ.get("COLAB_TTS_SECRET", "").strip()
 COLAB_TTS_TIMEOUT = float(os.environ.get("COLAB_TTS_TIMEOUT", "180"))
 

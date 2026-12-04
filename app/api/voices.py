@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import logging
 import uuid
 from pathlib import Path
 
@@ -17,6 +18,8 @@ from app.schemas.voice import VoiceJson, VoicePatch, VoiceResponse
 from app.services import storage, voice_files, voice_links, voice_store
 from app.services.audio import delete_file, media_type_for, save_bytes, save_recording
 from app.services.voice_prep import prepare_voice
+
+logger = logging.getLogger("uvicorn.error")
 
 router = APIRouter(prefix="/voices", tags=["voices"])
 
